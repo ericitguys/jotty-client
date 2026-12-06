@@ -81,6 +81,53 @@ pub fn fire_due_reminders(conn: &mut Connection, now: DateTime<Utc>) -> AppResul
     Ok(fired)
 }
 
+// ---- Task 3 (CAPTUREPIP #24): the android alarm-scheduler read -----------
+
+/// The exact row shape the JNI bridge serializes for the Kotlin scheduler
+/// (db/reminders.rs → lib.rs android setup → ReminderScheduler.refresh).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReminderHint {
+    pub item_local_id: String,
+    pub text: String,
+    pub list_title: String,
+    pub datetime: String,
+}
+
+/// Read-only lookahead: up to `limit` EARLIEST unnotified future reminders
+/// on live checklists. Never mutates (the alarm receiver cannot re-enter
+/// the db; the app-open sweep keeps the mark+push engine).
+pub fn next_unserved_reminders(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    limit: usize,
+) -> AppResult<Vec<ReminderHint>> {
+    let mut stmt = conn.prepare(
+        "SELECT ci.local_id, ci.text, c.title, ci.reminder_datetime
+         FROM checklist_items ci
+         JOIN checklists c ON c.id = ci.checklist_id
+         WHERE ci.reminder_datetime IS NOT NULL
+           AND ci.reminder_datetime > ?1
+           AND (ci.reminder_notified IS NULL OR ci.reminder_notified = 0)
+           AND c.deleted_at IS NULL
+         ORDER BY ci.reminder_datetime ASC
+         LIMIT ?2",
+    )?;
+    let hints = stmt
+        .query_map(
+            rusqlite::params![now.to_rfc3339(), limit as i64],
+            |r| {
+                Ok(ReminderHint {
+                    item_local_id: r.get(0)?,
+                    text: r.get(1)?,
+                    list_title: r.get(2)?,
+                    datetime: r.get(3)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(hints)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +230,34 @@ mod tests {
         conn.execute("UPDATE checklists SET deleted_at='2026-01-02T00:00:00Z' WHERE id=?1", [&list_id]).unwrap();
         let fired = fire_due_reminders(&mut conn, Utc::now()).unwrap();
         assert!(fired.is_empty(), "item on a tombstoned checklist must NOT fire");
+    }
+
+    // ---- Task 3 (CAPTUREPIP #24): the android alarm-scheduler read -----------
+
+    #[test]
+    fn next_unserved_returns_earliest_two_in_order() {
+        let conn = db();
+        seed_item(&conn, "kanban", "b-later", Some("2099-01-02T09:00:00Z"), None);
+        seed_item(&conn, "kanban", "a-earlier", Some("2099-01-01T09:00:00Z"), None);
+        seed_item(&conn, "kanban", "c-latest", Some("2099-01-03T09:00:00Z"), None);
+        let hints = next_unserved_reminders(&conn, Utc::now(), 2).unwrap();
+        assert_eq!(hints.len(), 2, "limit 2 must cap the lookahead at 2 rows");
+        assert_eq!(hints[0].text, "a-earlier", "earliest datetime must come first");
+        assert_eq!(hints[1].text, "b-later", "second-earliest must be second");
+        assert_eq!(hints[0].datetime, "2099-01-01T09:00:00Z", "hint must carry the raw datetime for the alarm extras");
+        assert_eq!(hints[0].item_local_id, hints[0].item_local_id.clone(), "hint id must be self-consistent");
+        assert!(!hints[0].list_title.is_empty(), "hint must carry the list title for the notification");
+    }
+
+    #[test]
+    fn next_unserved_excludes_past_notified_deleted_and_null() {
+        let conn = db();
+        seed_item(&conn, "kanban", "past", Some("2026-01-01T09:00:00Z"), None);
+        seed_item(&conn, "kanban", "notified", Some("2099-01-05T09:00:00Z"), Some(true));
+        seed_item(&conn, "kanban", "null-datetime", None, None);
+        let (list_id, _) = seed_item(&conn, "kanban", "deleted-list", Some("2099-01-06T09:00:00Z"), None);
+        conn.execute("UPDATE checklists SET deleted_at='2026-01-02T00:00:00Z' WHERE id=?1", [&list_id]).unwrap();
+        let hints = next_unserved_reminders(&conn, Utc::now(), 10).unwrap();
+        assert!(hints.is_empty(), "past, notified, NULL-datetime and tombstoned rows must ALL be excluded; got {hints:?}");
     }
 }

@@ -6,6 +6,7 @@ pub mod db;
 pub mod error;
 pub mod jotty;
 pub mod keys;
+pub mod reminders_android;
 pub mod state;
 pub mod sync;
 pub mod triage_ai;
@@ -154,6 +155,19 @@ pub fn run() {
             app.manage(state);
             sync::spawn_scheduler(app.handle().clone());
             diag::trace("setup:scheduler spawned; setup complete");
+
+            // CAPTUREPIP #24 task 3: android-only alarm-bridge wiring. The app
+            // is fully initialized (AppState managed) — query the next-2
+            // lookahead and hand the JSON to the Kotlin scheduler over JNI
+            // (one function: page.jotty.desktop.ReminderScheduler.refresh).
+            // tao 0.37's onCreate initializes ndk-context BEFORE the tauri
+            // setup runs, so ndk_context::android_context() is populated here.
+            // Failures are traced, never fatal (desktop sweep keeps working).
+            #[cfg(target_os = "android")]
+            {
+                crate::reminders_android::arm_scheduler_from_db(app.handle().clone());
+                diag::trace("setup:android alarm bridge dispatched");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -193,6 +207,7 @@ pub fn run() {
             commands::set_item_priority,
             commands::sweep_recurrence,
             commands::fire_reminders,
+            commands::list_next_unserved_reminders,
             commands::delete_item,
             commands::reorder_items,
             commands::list_categories,

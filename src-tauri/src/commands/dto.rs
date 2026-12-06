@@ -3,6 +3,19 @@ use crate::db::reminders::FiredReminder;
 use crate::db::{checklists, items, notes};
 use serde::Serialize;
 
+/// One future reminder the android alarm scheduler should arm (CAPTUREPIP #24
+/// task 3). The same rows also feed the JNI bridge as JSON (lib.rs android
+/// setup → ReminderScheduler.refresh) — camelCase keys are the CONTRACT for
+/// the Kotlin SharedPreferences re-arm list ('jotty_next_reminders').
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderHintDto {
+    pub item_local_id: String,
+    pub text: String,
+    pub list_title: String,
+    pub datetime: String,
+}
+
 /// One reminder notification that actually fired (fire = won the claim UPDATE).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

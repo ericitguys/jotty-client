@@ -1626,6 +1626,29 @@ pub async fn fire_reminders(
     fire_reminders_inner(&state).await.map_err(|e| e.to_string())
 }
 
+/// Read-only lookahead for the android alarm scheduler (CAPTUREPIP #24 task 3):
+/// the next `limit` (default 2, clamped 1..=10) unserved future reminders.
+/// Never mutates — the mark+push engine stays fire_reminders.
+#[tauri::command]
+pub async fn list_next_unserved_reminders(
+    state: tauri::State<'_, AppState>,
+    limit: Option<i64>,
+) -> Result<Vec<crate::commands::dto::ReminderHintDto>, String> {
+    let limit = limit.unwrap_or(2).clamp(1, 10) as usize;
+    let conn = state.db.lock().await;
+    let hints = crate::db::reminders::next_unserved_reminders(&conn, chrono::Utc::now(), limit)
+        .map_err(|e| e.to_string())?;
+    Ok(hints
+        .into_iter()
+        .map(|h| crate::commands::dto::ReminderHintDto {
+            item_local_id: h.item_local_id,
+            text: h.text,
+            list_title: h.list_title,
+            datetime: h.datetime,
+        })
+        .collect())
+}
+
 #[tauri::command]
 pub async fn delete_item(
     state: tauri::State<'_, AppState>,
