@@ -585,6 +585,38 @@ describe('Repeat → server-authoritative', () => {
     expect(remoteCalls.length).toBe(1);
   });
 
+  it('refusal on card A does not leak a stale error into a later Repeat menu (Back + card B)', async () => {
+    const refused: string[] = [];
+    invoke.mockImplementation((cmd: string, args?: { itemLocalId?: string }) => {
+      if (cmd === 'get_board_columns' || cmd === 'fetch_task_board') return Promise.resolve(board);
+      if (cmd === 'set_item_recurrence_remote') {
+        // only card i1 refuses; any later remote pick succeeds
+        if (args?.itemLocalId === 'i1' && refused.length === 0) {
+          refused.push(args.itemLocalId);
+          return Promise.reject(new Error('api error 400: NESTED_RECURRENCE'));
+        }
+        return Promise.resolve({});
+      }
+      return Promise.resolve({});
+    });
+    render(<KanbanBoard checklistId="b1" items={items} reload={async () => {}} />);
+    await waitFor(() => expect(screen.getByText('alpha')).toBeInTheDocument());
+    // card A refuses -> inline error
+    fireEvent.click(screen.getAllByRole('button', { name: 'Card actions' })[0]);
+    fireEvent.click(screen.getByText('Repeat'));
+    fireEvent.click(screen.getByText('Monthly'));
+    await waitFor(() => expect(screen.getByText(/api error 400/)).toBeInTheDocument());
+    // Back (Repeat block) closes the submenu: the error must be GONE
+    fireEvent.click(screen.getByText('Back'));
+    expect(screen.queryByText(/api error 400/)).toBeNull();
+    // close the whole menu via the backdrop, then reopen Repeat on card B (i2):
+    // still no stale error from card A's refusal
+    fireEvent.click(document.querySelector('.kanban-backdrop') as HTMLElement);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Card actions' })[1]);
+    fireEvent.click(screen.getByText('Repeat'));
+    expect(screen.queryByText(/api error 400/)).toBeNull();
+  });
+
   it('None clears via the remote rule null', async () => {
     invoke.mockImplementation((cmd: string) =>
       cmd === 'get_board_columns' || cmd === 'fetch_task_board'

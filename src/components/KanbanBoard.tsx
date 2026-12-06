@@ -208,7 +208,7 @@ export default function KanbanBoard({ checklistId, items, reload }: {
           return;
         }
       } else {
-        setRepeatError(String(remoteErr));
+        setRepeatError(remoteErr instanceof Error ? remoteErr.message : String(remoteErr));
         return; // submenu stays open, no reload
       }
     }
@@ -339,7 +339,7 @@ export default function KanbanBoard({ checklistId, items, reload }: {
 
   return (
     <div className="kanban-board">
-      {(menuFor || renaming || addingTo || colMenuFor) && <div className="kanban-backdrop" onClick={() => { setMenuFor(null); setRenaming(null); setDating(null); setReminding(null); setRepeating(null); setDetailFor(null); setReminderDate(''); setReminderTime(''); closeAddForm(); closeColMenu(); }} />}
+      {(menuFor || renaming || addingTo || colMenuFor) && <div className="kanban-backdrop" onClick={() => { setMenuFor(null); setRenaming(null); setDating(null); setReminding(null); setRepeating(null); setRepeatError(null); setDetailFor(null); setReminderDate(''); setReminderTime(''); closeAddForm(); closeColMenu(); }} />}
       {cols.map((col) => (
         <div className="kanban-col" key={col.id}
              onDragOver={(e) => e.preventDefault()}
@@ -509,7 +509,7 @@ export default function KanbanBoard({ checklistId, items, reload }: {
                             server-first with the offline fallback above. */}
                         <RepeatPresetMenu
                           onPick={(key) => { void pickRecurrence(item.localId, key); }}
-                          onBack={() => setRepeating(null)}
+                          onBack={() => { setRepeating(null); setRepeatError(null); }}
                         />
                         {repeatError && <p className="kanban-reminder-hint repeat-error">{repeatError}</p>}
                       </div>
@@ -530,7 +530,7 @@ export default function KanbanBoard({ checklistId, items, reload }: {
                           }
                           setReminding(item.localId);
                         }}>Set reminder</button>
-                        <button onClick={() => setRepeating(item.localId)}>Repeat</button>
+                        <button onClick={() => { setRepeatError(null); setRepeating(item.localId); }}>Repeat</button>
                         {item.reminderDatetime && <button onClick={() => clearReminder(item.localId)}>Clear reminder</button>}
                         <button onClick={() => { setRenameText(item.text); setRenaming(item.localId); setMenuFor(null); }}>Rename</button>
                         <button className="kanban-danger" onClick={async () => { setMenuFor(null); await api.deleteItem(checklistId, item.localId); await reload(); }}>Delete</button>
