@@ -1496,9 +1496,9 @@ pub async fn set_item_recurrence_remote(
             .unwrap_or_default();
         (lt, row.server_path.clone(), row.server_item_id.clone(), row.text, row.target_date)
     };
-    let kanban_family = list_type == "kanban" || list_type == "task";
-    if !kanban_family {
-        return Err("recurrence only works on kanban boards".into());
+    let allowed = matches!(list_type.as_str(), "kanban" | "task" | "simple");
+    if !allowed {
+        return Err(format!("recurrence authoring is not supported on {list_type} lists (kanban, task, simple only)"));
     }
     // wire value: None = null (clear); Some = {"rrule","dtstart","until"?}.
     // dtstart anchors to the row's target date (UTC midnight) else now — the
@@ -1534,7 +1534,8 @@ pub async fn set_item_recurrence_remote(
             }
         }
     };
-    if server_item_id.is_some() {
+    let kanban_family = list_type == "kanban" || list_type == "task";
+    if server_item_id.is_some() && kanban_family {
         client.set_kanban_item_recurrence(&checklist_id, &resolved_id_or_path, value).await.map_err(|e| e.to_string())?;
     } else {
         client.update_item_recurrence(&checklist_id, &resolved_id_or_path, value).await.map_err(|e| e.to_string())?;
@@ -5568,5 +5569,146 @@ mod tests {
         let res3 = brain_fetch_inner(&state, q.clone()).await.unwrap();
         assert!(res3.from_cache);
         assert!(res3.stale, "last_sync_at after fetched_at must make snapshot stale");
+    }
+
+    // ---- CAPTUREPIP #23 task 4: set_item_recurrence_remote widens the gate ----
+
+    // Seed helper mirroring seed_due_recurring's raw-INSERT shape: explicit
+    // list_type (NewChecklist has no field) + a clean item row (dirty=0, so
+    // the echo reconcile's claimed-UPDATE takes server truth and stamps it).
+    fn seed_recurrence_row(conn: &Connection, list_id: &str, list_type: &str, server_item_id: Option<&str>) -> String {
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES (?1, 'L', 'Home', ?2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0)",
+            rusqlite::params![list_id, list_type],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO checklist_items (local_id, checklist_id, text, completed, position, dirty, server_path, server_item_id) VALUES ('i-1', ?1, 'card', 0, 0, 0, '0', ?2)",
+            rusqlite::params![list_id, server_item_id],
+        ).unwrap();
+        "i-1".to_string()
+    }
+
+    // Echo payload the mock server answers BOTH identity-resolution and the
+    // post-write re-fetch with: the authored series + a server-computed
+    // nextDue, so the reconcile passthrough lands the serverNextDue stamp.
+    fn echo_checklists_body() -> serde_json::Value {
+        serde_json::json!({ "checklists": [
+            { "id": "l1", "title": "L", "category": "Home", "type": "simple",
+              "createdAt": "2026-01-01T00:00:00.000Z", "updatedAt": "2026-01-01T00:00:00.000Z",
+              "items": [ { "text": "card",
+                           "recurrence": { "rrule": "FREQ=WEEKLY;INTERVAL=1",
+                                           "dtstart": "2026-12-06T00:00:00+00:00",
+                                           "nextDue": "2026-12-13T00:00:00+00:00" } } ] }
+        ]})
+    }
+
+    fn assert_row_stamped(conn: &Connection, local_id: &str) {
+        let rec = crate::db::items::get(conn, local_id).unwrap().unwrap()
+            .recurrence
+            .unwrap_or_else(|| panic!("item {local_id} must carry an echoed recurrence"));
+        let v: serde_json::Value = serde_json::from_str(&rec).unwrap();
+        assert_eq!(
+            v["rrule"].as_str(),
+            Some("FREQ=WEEKLY;INTERVAL=1"),
+            "echoed recurrence must carry the authored rrule, got: {v}"
+        );
+        assert_eq!(
+            v["serverNextDue"].as_str(),
+            Some("2026-12-13T00:00:00+00:00"),
+            "echo reconcile must stamp serverNextDue on the row, got: {v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_item_recurrence_remote_simple_list_routes_patch() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let s = MockServer::start().await;
+        // identity resolution + echo re-fetch (GET) and the PATCH write.
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(echo_checklists_body()))
+            .mount(&s).await;
+        Mock::given(method("PATCH")).and(path("/api/checklists/l1/items/0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&s).await;
+        // NO PUT is wired for the kanban route: any dispatch onto it 500s and
+        // fails the call — the patch-routes assertion is structural.
+        Mock::given(method("PUT")).and(path("/api/kanban/l1/items/i-1"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("kanban PUT must not fire for a simple row"))
+            .mount(&s).await;
+
+        let state = test_state_with_client(&s.uri()).await;
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let local_id = {
+            let conn = state.db.lock().await;
+            seed_recurrence_row(&conn, "l1", "simple", None)
+        };
+        set_item_recurrence_remote(state.clone(), "l1".into(), local_id.clone(), Some("FREQ=WEEKLY;INTERVAL=1".into())).await.unwrap();
+        let conn = state.db.lock().await;
+        assert_row_stamped(&conn, &local_id);
+    }
+
+    #[tokio::test]
+    async fn set_item_recurrence_remote_kanban_still_routes_put() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let s = MockServer::start().await;
+        Mock::given(method("PUT")).and(path("/api/kanban/l1/items/sid-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&s).await;
+
+        let state = test_state_with_client(&s.uri()).await;
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let local_id = {
+            let conn = state.db.lock().await;
+            seed_recurrence_row(&conn, "l1", "kanban", Some("sid-1"))
+        };
+        set_item_recurrence_remote(state.clone(), "l1".into(), local_id.clone(), Some("FREQ=WEEKLY;INTERVAL=1".into())).await.unwrap();
+        // write went to the kanban PUT-id route (the echo re-fetch adds a GET;
+        // nothing else may have fired)
+        let reqs = s.received_requests().await.unwrap();
+        assert!(reqs.len() >= 1, "the kanban PUT must have fired");
+        let puts: Vec<_> = reqs.iter().filter(|r| r.method == "PUT").collect();
+        assert_eq!(puts.len(), 1, "exactly one kanban PUT (plus the echo GET re-fetch), got methods: {:?}", reqs.iter().map(|r| r.method.clone()).collect::<Vec<_>>());
+        assert_eq!(puts[0].method, "PUT", "the kanban stable-id arm must stay the PUT route");
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body["recurrence"]["rrule"], "FREQ=WEEKLY;INTERVAL=1");
+    }
+
+    #[tokio::test]
+    async fn set_item_recurrence_remote_simple_spurious_server_item_id_still_patches() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(echo_checklists_body()))
+            .mount(&s).await;
+        // the spurious stable id rides the PATCH path (simple items never
+        // carry stable ids on the checklist wire — isCardRef is kanban-only)
+        Mock::given(method("PATCH")).and(path("/api/checklists/l1/items/sid-spurious"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/kanban/l1/items/sid-spurious"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("kanban PUT must not fire for a simple row"))
+            .mount(&s).await;
+
+        let state = test_state_with_client(&s.uri()).await;
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let state = app.state::<AppState>();
+        let local_id = {
+            let conn = state.db.lock().await;
+            seed_recurrence_row(&conn, "l1", "simple", Some("sid-spurious"))
+        };
+        set_item_recurrence_remote(state.clone(), "l1".into(), local_id.clone(), Some("FREQ=WEEKLY;INTERVAL=1".into())).await.unwrap();
+        let conn = state.db.lock().await;
+        assert_row_stamped(&conn, &local_id);
     }
 }
