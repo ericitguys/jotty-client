@@ -8,6 +8,8 @@ import Dropdown from './Dropdown';
 import type { DropdownOption } from './Dropdown';
 import { Icon } from './icons';
 import { relativeAge } from '../util/relativeTime';
+import { labelForR, presetRule } from '../util/recurrenceRules';
+import RepeatPresetMenu from './RepeatPresetMenu';
 
 export default function ChecklistView({ checklistId }: { checklistId: string }) {
   const refreshAll = useStore((s) => s.refreshAll);
@@ -20,6 +22,11 @@ export default function ChecklistView({ checklistId }: { checklistId: string }) 
   const [listMeta, setListMeta] = useState<ChecklistDto | null>(null);
   const [newText, setNewText] = useState('');
   const [dragId, setDragId] = useState<string | null>(null);
+  // Simple-list Repeat (CAPTUREPIP #23 task 3): which top-level row's preset
+  // menu is open + the inline error from the last pick attempt. The error is
+  // cleared on menu close AND on switching the targeted row (task-2 review).
+  const [repeatFor, setRepeatFor] = useState<string | null>(null);
+  const [repeatError, setRepeatError] = useState<string | null>(null);
 
   // Meta (title/category) is loaded ONLY when switching checklists — reload()
   // below must never snap the header fields back while the user edits them.
@@ -138,6 +145,32 @@ export default function ChecklistView({ checklistId }: { checklistId: string }) 
     await refreshCatalog();
   };
 
+  // Simple-list Repeat picker (CAPTUREPIP #23 task 3, re-implemented locally —
+  // NOT KanbanBoard's pickRecurrence: the two surfaces differ in fallback
+  // eligibility). Server-authoritative ALWAYS for simple lists:
+  // 'none' -> rule null; on catch the reason is normalized
+  // (e instanceof Error ? e.message : String(e)):
+  // - startsWith('http error') = OFFLINE -> inline text EXACTLY
+  //   'Repeat needs a connection on this list', menu stays open, NO local
+  //   invoke (simple lists NEVER call set_item_recurrence);
+  // - any other rejection = server refusal (e.g. NESTED_RECURRENCE 400) ->
+  //   show the error text inline, menu stays open;
+  // - success -> close + reload() + refreshCatalog().
+  const pickSimpleRecurrence = async (item: ItemDto, presetKey: string | 'none') => {
+    setRepeatError(null);
+    const rule = presetKey === 'none' ? null : presetRule(presetKey) ?? null;
+    try {
+      await api.setItemRecurrenceRemote(checklistId, item.localId, rule);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      setRepeatError(reason.startsWith('http error') ? 'Repeat needs a connection on this list' : reason);
+      return; // menu stays open, no reload, no local fallback
+    }
+    setRepeatFor(null);
+    await reload();
+    await refreshCatalog();
+  };
+
   const onDrop = async (targetId: string, e: DragEvent) => {
     const drag = e.dataTransfer.getData('text/plain') || dragId;
     if (!drag || drag === targetId) return;
@@ -182,7 +215,38 @@ export default function ChecklistView({ checklistId }: { checklistId: string }) 
         <input type="checkbox" checked={item.completed} onChange={() => toggle(item)} />
         <span className="item-text" style={{ cursor: 'pointer' }} onClick={() => onTextClick(item)}>{item.text}</span>
         {item.targetDate && <span className="item-date-chip">{item.targetDate}</span>}
+        {(() => {
+          // Repeat chip (task 3): reuse labelForR against the stored recurrence
+          // JSON for a small inline label (the .repeat-chip class kanban uses).
+          if (item.recurrence) {
+            try {
+              const rec = JSON.parse(item.recurrence) as { rrule?: unknown };
+              if (rec && typeof rec.rrule === 'string') {
+                return <span className="repeat-chip">{labelForR(rec.rrule) ?? 'Repeat'}</span>;
+              }
+            } catch { /* not parseable: no chip */ }
+          }
+          return null;
+        })()}
         <input value={item.text} onChange={(e) => rename(item, e.target.value)} />
+        {/* TOP-LEVEL only: upstream refuses nested recurrence, so children get
+            no button. Opening a row's menu (re)targets it; closing/Back clears
+            the error. */}
+        {item.parentLocalId === null && (
+          repeatFor === item.localId ? (
+            <>
+              <RepeatPresetMenu
+                onPick={(key) => { void pickSimpleRecurrence(item, key); }}
+                onBack={() => { setRepeatFor(null); setRepeatError(null); }}
+              />
+              {repeatError && <p className="repeat-error">{repeatError}</p>}
+            </>
+          ) : (
+            <button aria-label="Set repeat" title="Repeat" onClick={() => { setRepeatError(null); setRepeatFor(item.localId); }}>
+              Repeat
+            </button>
+          )
+        )}
         <button className="row-del" aria-label="Delete item" title="Delete" onClick={() => remove(item)}><Icon name="x" size={12}/></button>
       </div>
       <ul>

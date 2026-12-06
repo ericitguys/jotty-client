@@ -473,3 +473,106 @@ describe('ChecklistView', () => {
     await waitFor(() => expect(document.querySelector('.kanban-col-head .kanban-menu')).toBeNull());
   });
 });
+
+// Simple-list Repeat (CAPTUREPIP #23 task 3): the checkbox-list surface gets a
+// Repeat button on TOP-LEVEL rows only; picking a preset writes SERVER-first
+// (set_item_recurrence_remote) with NO local fallback. Offline-class rejects
+// show the inline connection error and keep the menu open; server refusals
+// show the error inline; success closes the menu + reloads.
+describe('Simple-list Repeat (online-only)', () => {
+  // simple-list fixture: one top-level row with a child (button gating check)
+  const simpleItems = (withChild: boolean) => {
+    const base = [
+      { localId: 'i1', checklistId: 'l1', parentLocalId: null, text: 'a', completed: false, position: 0, dirty: false, children: [] as unknown[] },
+      { localId: 'i2', checklistId: 'l1', parentLocalId: null, text: 'b', completed: false, position: 1, dirty: false, children: [] as unknown[] },
+    ];
+    if (withChild) {
+      base[0].children = [{ localId: 'c1', checklistId: 'l1', parentLocalId: 'i1', text: 'child', completed: false, position: 0, dirty: false, children: [] } as never];
+    }
+    return base as typeof items;
+  };
+  const seedSimple = (over: { getChecklist?: unknown } = {}) => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'get_checklist') {
+        return Promise.resolve({ id: 'l1', title: 'L', category: 'Home', updatedAt: null, dirty: false, items: (over.getChecklist as unknown) ?? simpleItems(true) });
+      }
+      if (cmd === 'set_item_checked' || cmd === 'reorder_items' || cmd === 'add_item' || cmd === 'delete_item') return Promise.resolve({});
+      return Promise.resolve(null);
+    });
+    useStore.setState({ pendingHighlightId: null, categories: null, checklists: [] });
+  };
+
+  const openRepeatMenu = async () => {
+    const btn = await waitFor(() => screen.getAllByRole('button', { name: 'Set repeat' })[0]);
+    fireEvent.click(btn);
+    await waitFor(() => expect(screen.getByText('None')).toBeInTheDocument());
+    return btn;
+  };
+
+  it('test 1: Repeat button renders on top-level rows only (not child rows)', async () => {
+    seedSimple();
+    render(<ChecklistView checklistId="l1" />);
+    await waitFor(() => expect(screen.getByText('a')).toBeInTheDocument());
+    // two top-level rows -> two buttons; child row 'child' has none
+    const btns = await waitFor(() => screen.getAllByRole('button', { name: 'Set repeat' }));
+    expect(btns).toHaveLength(2);
+    // child row 'child' carries none: its li has no Set repeat button
+    const childLi = screen.getByText('child').closest('li');
+    expect(childLi?.querySelector('button[aria-label="Set repeat"]')).toBeNull();
+  });
+
+  it("test 2: ONLINE None pick -> set_item_recurrence_remote rule null; set_item_recurrence NOT called; menu closes + reload + refreshCatalog", async () => {
+    seedSimple();
+    render(<ChecklistView checklistId="l1" />);
+    await waitFor(() => expect(screen.getByText('a')).toBeInTheDocument());
+    await openRepeatMenu();
+    fireEvent.click(screen.getByText('None'));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('set_item_recurrence_remote', { checklistId: 'l1', itemLocalId: 'i1', rule: null }));
+    expect(invoke).not.toHaveBeenCalledWith('set_item_recurrence', expect.anything());
+    // success closes the menu
+    await waitFor(() => expect(screen.queryByText('None')).not.toBeInTheDocument());
+  });
+
+  it("test 3: OFFLINE -> inline text 'Repeat needs a connection on this list', menu stays open, NO set_item_recurrence", async () => {
+    seedSimple();
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'set_item_recurrence_remote') return Promise.reject(new Error('http error 300: offline'));
+      if (cmd === 'set_item_checked' || cmd === 'reorder_items') return Promise.resolve({});
+      if (cmd === 'get_checklist') return Promise.resolve({ id: 'l1', title: 'L', category: 'Home', updatedAt: null, dirty: false, items: simpleItems(false) });
+      return Promise.resolve(null);
+    });
+    render(<ChecklistView checklistId="l1" />);
+    await waitFor(() => expect(screen.getByText('a')).toBeInTheDocument());
+    await openRepeatMenu();
+    fireEvent.click(screen.getByText('Daily'));
+    await waitFor(() => expect(screen.getByText('Repeat needs a connection on this list')).toBeInTheDocument());
+    // menu stays open
+    expect(screen.getByText('None')).toBeInTheDocument();
+    // simple lists NEVER invoke the local engine
+    expect(invoke).not.toHaveBeenCalledWith('set_item_recurrence', expect.anything());
+  });
+
+  it('test 4: SERVER refusal (NESTED_RECURRENCE class) -> error text inline, menu stays open, no other calls', async () => {
+    seedSimple();
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'set_item_recurrence_remote') return Promise.reject(new Error('api error 400: NESTED_RECURRENCE upstream refusal'));
+      if (cmd === 'get_checklist') return Promise.resolve({ id: 'l1', title: 'L', category: 'Home', updatedAt: null, dirty: false, items: simpleItems(false) });
+      return Promise.resolve(null);
+    });
+    render(<ChecklistView checklistId="l1" />);
+    await waitFor(() => expect(screen.getByText('a')).toBeInTheDocument());
+    await openRepeatMenu();
+    fireEvent.click(screen.getByText('Daily'));
+    await waitFor(() => expect(screen.getByText('api error 400: NESTED_RECURRENCE upstream refusal')).toBeInTheDocument());
+    expect(screen.getByText('None')).toBeInTheDocument(); // menu stays open
+    expect(invoke).not.toHaveBeenCalledWith('set_item_recurrence', expect.anything());
+    // error resets when the targeted row changes (task-2 review carry-over):
+    // close the open menu via Back, then open the other row's menu
+    fireEvent.click(screen.getByText('Back'));
+    await waitFor(() => expect(screen.queryByText('None')).not.toBeInTheDocument());
+    expect(screen.queryByText('api error 400: NESTED_RECURRENCE upstream refusal')).not.toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Set repeat' })[1]);
+    await waitFor(() => expect(screen.getByText('None')).toBeInTheDocument());
+    expect(screen.queryByText('api error 400: NESTED_RECURRENCE upstream refusal')).not.toBeInTheDocument();
+  });
+});

@@ -2131,3 +2131,14 @@ button.triage-preset:hover {
 .kanban-col-label-input { width: 100%; background: var(--panel-input); border: 1px solid var(--border-soft); border-radius: 6px; padding: 4px 6px; color: var(--text); font-size: 13px; box-sizing: border-box; }
 .kanban-col-palette { display: flex; gap: 4px; flex-wrap: wrap; margin: 4px 0; }
 
+
+/* CAPTUREPIP #23 task 3: simple-list repeat chip + inline Repeat error —
+   same visual language as kanban's recurrence badge; error mirrors
+   kanban-reminder-hint (red inline hint) inside the preset menu */
+.repeat-chip {
+  font-size: 11px; padding: 1px 7px; border-radius: 999px; flex: none;
+  border: 1px solid var(--border-soft); color: var(--muted);
+  background: var(--bg); white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 3px;
+}
+.repeat-error { color: var(--danger); font-size: 12.5px; margin: 4px 0 0; }
