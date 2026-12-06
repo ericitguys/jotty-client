@@ -60,6 +60,9 @@ beforeEach(() => {
     // per-test mockImplementation override REPLACES this whole impl, so any
     // command a flow touches must be listed again in the override.
     if (cmd === 'set_item_recurrence') return Promise.resolve({});
+    // task 2 (server-authoritative): the default remote write resolves too —
+    // the base state is ONLINE, the offline/refusal paths opt out per test.
+    if (cmd === 'set_item_recurrence_remote') return Promise.resolve({});
     return Promise.resolve({});
   });
 });
@@ -519,6 +522,82 @@ describe('tier B board cards (task 3)', () => {
 // Mirrors the menu/menu-branch harness above (Move-to/reminder fences): same
 // board fixture, same Card-actions-first-card flow, same invoke assertions.
 
+// Task 2 reshape: Repeat writes are server-authoritative — pickRecurrence tries
+// set_item_recurrence_remote with the RRULE (null = clear), falls back to the
+// local set_item_recurrence preset ONLY on an offline-class ('http error…')
+// rejection; any other rejection is a server refusal (submenu stays open +
+// inline error). The two write tests below retarget their assertions to the
+// remote command (same pick + reload contract); base mock resolves remote.
+
+describe('Repeat → server-authoritative', () => {
+  const openRepeatMenu = async () => {
+    await waitFor(() => expect(screen.getByText('alpha')).toBeInTheDocument());
+    fireEvent.click(screen.getAllByRole('button', { name: 'Card actions' })[0]);
+    fireEvent.click(screen.getByText('Repeat'));
+  };
+
+  it('ONLINE: picking Weekly calls set_item_recurrence_remote with the RRULE and not the local command', async () => {
+    const reload = vi.fn(async () => {});
+    invoke.mockImplementation((cmd: string) =>
+      cmd === 'get_board_columns' || cmd === 'fetch_task_board'
+        ? Promise.resolve(board)
+        : Promise.resolve({}));
+    render(<KanbanBoard checklistId="b1" items={items} reload={reload} />);
+    await openRepeatMenu();
+    fireEvent.click(screen.getByText('Weekly'));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('set_item_recurrence_remote', { checklistId: 'b1', itemLocalId: 'i1', rule: 'FREQ=WEEKLY;INTERVAL=1' }));
+    expect(invoke).not.toHaveBeenCalledWith('set_item_recurrence', expect.anything());
+    // success closes the card menu (backdrop unmounts)
+    await waitFor(() => expect(screen.queryByText('Weekly')).toBeNull());
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+  });
+
+  it('OFFLINE: http-error rejection falls back to the local engine silently', async () => {
+    const reload = vi.fn(async () => {});
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'get_board_columns' || cmd === 'fetch_task_board') return Promise.resolve(board);
+      if (cmd === 'set_item_recurrence_remote') return Promise.reject(new Error('http error: offline'));
+      return Promise.resolve({});
+    });
+    render(<KanbanBoard checklistId="b1" items={items} reload={reload} />);
+    await openRepeatMenu();
+    fireEvent.click(screen.getByText('Daily'));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('set_item_recurrence', { checklistId: 'b1', itemLocalId: 'i1', preset: 'daily' }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+    // the fallback is silent: no error text in the (closed) menu
+    expect(screen.queryByText(/http error/)).toBeNull();
+  });
+
+  it('SERVER refusal: non-http rejection shows an inline error, keeps the submenu open, calls nothing further', async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'get_board_columns' || cmd === 'fetch_task_board') return Promise.resolve(board);
+      if (cmd === 'set_item_recurrence_remote') return Promise.reject(new Error('api error 400: RECURRENCE_REFUSED'));
+      return Promise.resolve({});
+    });
+    render(<KanbanBoard checklistId="b1" items={items} reload={async () => {}} />);
+    await openRepeatMenu();
+    fireEvent.click(screen.getByText('Monthly'));
+    await waitFor(() => expect(screen.getByText(/api error 400/)).toBeInTheDocument());
+    // submenu still open + no further invokes
+    expect(screen.getByText('Back')).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith('set_item_recurrence', expect.anything());
+    const remoteCalls = invoke.mock.calls.filter((c) => c[0] === 'set_item_recurrence_remote');
+    expect(remoteCalls.length).toBe(1);
+  });
+
+  it('None clears via the remote rule null', async () => {
+    invoke.mockImplementation((cmd: string) =>
+      cmd === 'get_board_columns' || cmd === 'fetch_task_board'
+        ? Promise.resolve(board)
+        : Promise.resolve({}));
+    render(<KanbanBoard checklistId="b1" items={items} reload={async () => {}} />);
+    await openRepeatMenu();
+    fireEvent.click(screen.getByText('None'));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('set_item_recurrence_remote', { checklistId: 'b1', itemLocalId: 'i1', rule: null }));
+    expect(invoke).not.toHaveBeenCalledWith('set_item_recurrence', expect.anything());
+  });
+});
+
 describe('KanbanBoard recurrence (task 4)', () => {
   it('repeat menu renders the six options', async () => {
     render(<KanbanBoard checklistId="b1" items={items} reload={async () => {}} />);
@@ -542,8 +621,10 @@ describe('KanbanBoard recurrence (task 4)', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Card actions' })[0]);
     fireEvent.click(screen.getByText('Repeat'));
     fireEvent.click(screen.getByText('Bi-weekly'));
-    // preset key literal mirrors the rust engine's Preset::key (db/recurrence.rs)
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('set_item_recurrence', { checklistId: 'b1', itemLocalId: 'i1', preset: 'biweekly' }));
+    // task 2: server-authoritative write — the pick rides set_item_recurrence_remote
+    // with the shared-map RRULE (keys mirror the rust engine's Preset::key)
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('set_item_recurrence_remote', { checklistId: 'b1', itemLocalId: 'i1', rule: 'FREQ=WEEKLY;INTERVAL=2' }));
+    expect(invoke).not.toHaveBeenCalledWith('set_item_recurrence', expect.anything());
     await waitFor(() => expect(reload).toHaveBeenCalled());
   });
 
@@ -554,7 +635,9 @@ describe('KanbanBoard recurrence (task 4)', () => {
     fireEvent.click(screen.getAllByRole('button', { name: 'Card actions' })[0]);
     fireEvent.click(screen.getByText('Repeat'));
     fireEvent.click(screen.getByText('None'));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('set_item_recurrence', { checklistId: 'b1', itemLocalId: 'i1', preset: null }));
+    // task 2: the clear rides the remote null rule (not the local preset)
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('set_item_recurrence_remote', { checklistId: 'b1', itemLocalId: 'i1', rule: null }));
+    expect(invoke).not.toHaveBeenCalledWith('set_item_recurrence', expect.anything());
     await waitFor(() => expect(reload).toHaveBeenCalled());
   });
 

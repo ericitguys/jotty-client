@@ -7,6 +7,8 @@ import DateDropdown from './DateDropdown';
 import { timeDropdownOptions, roundToQuarter } from './timeOptions';
 import { dateLabel, todayYmd } from './calendarGrid';
 import { Icon } from './icons';
+import RepeatPresetMenu from './RepeatPresetMenu';
+import { presetRule, labelForR } from '../util/recurrenceRules';
 
 // Z-form/offset ISO -> local 'YYYY-MM-DDTHH:mm' for datetime-local prefill (T7.1):
 // datetime-local inputs SANITIZE TZ-suffixed values to empty, so raw stored reminders
@@ -34,14 +36,7 @@ export const formatReminderTime = (iso: string | null | undefined): string => {
 // nextDue, ...} — device-local, never synced) -> display label + next reset
 // date. Null when absent/unparseable (never a lying chip); an unrecognized
 // rrule still labels 'Repeat' (custom rules authored on the web stay visible).
-// Preset RRULEs are byte-verbatim from the rust engine (db/recurrence.rs).
-const RECURRENCE_LABELS: Record<string, string> = {
-  'FREQ=DAILY;INTERVAL=1': 'Daily',
-  'FREQ=WEEKLY;INTERVAL=1': 'Weekly',
-  'FREQ=WEEKLY;INTERVAL=2': 'Bi-weekly',
-  'FREQ=MONTHLY;INTERVAL=1': 'Monthly',
-  'FREQ=YEARLY;INTERVAL=1': 'Yearly',
-};
+// Labels come from the shared preset map (task 1) — the local copy is gone.
 const recurrenceMeta = (raw: string | null | undefined): { label: string; nextDueYmd: string | null } | null => {
   if (!raw) return null;
   let rec: { rrule?: unknown; nextDue?: unknown };
@@ -50,7 +45,7 @@ const recurrenceMeta = (raw: string | null | undefined): { label: string; nextDu
   const nextDue = typeof rec.nextDue === 'string' && !isNaN(new Date(rec.nextDue).getTime())
     ? rec.nextDue.slice(0, 10) // UTC date part (R-rec-8: stamps use the UTC date)
     : null;
-  return { label: RECURRENCE_LABELS[rec.rrule] ?? 'Repeat', nextDueYmd: nextDue };
+  return { label: labelForR(rec.rrule) ?? 'Repeat', nextDueYmd: nextDue };
 };
 
 export default function KanbanBoard({ checklistId, items, reload }: {
@@ -79,6 +74,9 @@ export default function KanbanBoard({ checklistId, items, reload }: {
   // recurrence menu (task 4): which card's Repeat preset list is open —
   // mirrors dating/reminding, cleared with them on the backdrop tap.
   const [repeating, setRepeating] = useState<string | null>(null);
+  // repeat pick error (task 2): a SERVER refusal (non-offline rejection) keeps
+  // the submenu open with the error inline; the offline fallback stays silent.
+  const [repeatError, setRepeatError] = useState<string | null>(null);
   // details sub-panel (P8): which card's Details editor is open + the values
   // it authors (description textarea + estimated-hours input). estErr gates
   // the negative-hours inline error (a rejected value never invokes).
@@ -184,13 +182,38 @@ export default function KanbanBoard({ checklistId, items, reload }: {
     await api.setItemReminder(checklistId, localId, null);
     await reload();
   };
-  // Recurrence picking (task 4): null clears the rule, a preset key authors
-  // the LOCAL-ONLY one (set_item_recurrence writes the recurrence column,
-  // never an outbox op); menu closes + reload mirrors move().
-  const pickRecurrence = async (localId: string, preset: string | null) => {
+  // Repeat picking (task 2, server-authoritative): the pick is written to the
+  // SERVER first (set_item_recurrence_remote with the raw RRULE; null clears).
+  // An OFFLINE-class rejection ('http error…') falls back to the LOCAL engine
+  // (set_item_recurrence with the preset key; null clears — kanban-family
+  // only, which this surface is). ANY other rejection = server refusal: the
+  // submenu stays open with the error inline, nothing else invokes. Success
+  // closes + reload (move() idiom). The 'none' sentinel maps to null on both
+  // paths; presetRule/preset come from task 1's shared map.
+  const pickRecurrence = async (localId: string, presetKey: string | 'none') => {
+    setRepeatError(null);
+    const rule = presetKey === 'none' ? null : presetRule(presetKey) ?? null;
+    try {
+      await api.setItemRecurrenceRemote(checklistId, localId, rule);
+    } catch (remoteErr) {
+      // OFFLINE class only: the tauri http plugin surfaces transport failures
+      // as 'http error ...' — a raw string reject (production) or an Error
+      // whose message carries the same prefix; anything else is a refusal.
+      const reason = remoteErr instanceof Error ? remoteErr.message : String(remoteErr);
+      if (reason.startsWith('http error')) {
+        try {
+          await api.setItemRecurrence(checklistId, localId, presetKey === 'none' ? null : presetKey);
+        } catch (localErr) {
+          setRepeatError(String(localErr));
+          return;
+        }
+      } else {
+        setRepeatError(String(remoteErr));
+        return; // submenu stays open, no reload
+      }
+    }
     setRepeating(null);
     setMenuFor(null);
-    await api.setItemRecurrence(checklistId, localId, preset);
     await reload();
   };
   // Details sub-panel actions (P8): description Save commits + closes (empty
@@ -481,15 +504,14 @@ export default function KanbanBoard({ checklistId, items, reload }: {
                       </div>
                     ) : repeating === item.localId ? (
                       <div className="kanban-recurrence-edit">
-                        {/* picking calls set_item_recurrence; preset keys match
-                            the rust engine's Preset::key (db/recurrence.rs) */}
-                        <button onClick={() => pickRecurrence(item.localId, null)}>None</button>
-                        <button onClick={() => pickRecurrence(item.localId, 'daily')}>Daily</button>
-                        <button onClick={() => pickRecurrence(item.localId, 'weekly')}>Weekly</button>
-                        <button onClick={() => pickRecurrence(item.localId, 'biweekly')}>Bi-weekly</button>
-                        <button onClick={() => pickRecurrence(item.localId, 'monthly')}>Monthly</button>
-                        <button onClick={() => pickRecurrence(item.localId, 'yearly')}>Yearly</button>
-                        <button onClick={() => setRepeating(null)}>Back</button>
+                        {/* task 2: the shared preset submenu (task 1's
+                            RepeatPresetMenu); pickRecurrence routes the write
+                            server-first with the offline fallback above. */}
+                        <RepeatPresetMenu
+                          onPick={(key) => { void pickRecurrence(item.localId, key); }}
+                          onBack={() => setRepeating(null)}
+                        />
+                        {repeatError && <p className="kanban-reminder-hint repeat-error">{repeatError}</p>}
                       </div>
                     ) : (
                       <>
