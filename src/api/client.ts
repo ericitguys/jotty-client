@@ -115,6 +115,9 @@ export const setItemRecurrenceRemote = (checklistId: string, itemLocalId: string
 // Frontend sweep trigger (task 4): rolls every due recurring card; returns the
 // rolled top-level count. RecurrenceSweepTimer rides it (immediate + 60s).
 export const sweepRecurrence = () => invoke<number>('sweep_recurrence');
+// Reminder sweep (task 2): marks due reminders + returns each fired row (camelCase DTOs);
+// ReminderSweepTimer posts one OS notification per entry from it.
+export const fireReminders = () => invoke<T.FiredReminderDto[]>('fire_reminders');
 // Appointments agenda: one entry per dated item across synced lists (pure
 // local read; the UI groups by date).
 export const listAgenda = () => invoke<T.AgendaEntry[]>('list_agenda');

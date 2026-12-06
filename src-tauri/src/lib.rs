@@ -50,6 +50,7 @@ pub fn run() {
     ));
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             diag::trace("setup:enter");
             let db_dir = app.path().app_data_dir()?;

@@ -107,4 +107,13 @@ export interface VoiceRetryStatsDto {
  * "no appointment in the transcript" (the command returns null then). */
 export interface AppointmentDraftDto {
   title: string | null; date: string | null; time: string | null;
+}// One reminder that fired (fire_reminders command response, camelCase).
+export interface FiredReminderDto {
+  itemLocalId?: string;
+  checklistId?: string;
+  text?: string;
+  listTitle?: string;
+  datetime?: string;
+  kanbanFamily?: boolean;
+  serverItemId?: string | null;
 }

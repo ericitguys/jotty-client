@@ -11,6 +11,7 @@ import BrainView from './components/BrainView';
 import SyncBadge from './components/SyncBadge';
 import VoicePendingBadge from './components/VoicePendingBadge';
 import RecurrenceSweepTimer from './components/RecurrenceSweepTimer';
+import ReminderSweepTimer from './components/ReminderSweepTimer';
 import ConflictDialog from './components/ConflictDialog';
 import CommandBar from './components/CommandBar';
 import { QuickCapture } from './components/QuickCapture';
@@ -360,6 +361,9 @@ export default function App() {
           scanner parity — a null-rendering effect shell; failures stay silent
           (the next tick and the rust-side sweep seats retry anyway). */}
       <RecurrenceSweepTimer />
+      {/* reminder sweep (task 2): immediate on mount + every 60s — posts one
+          OS notification per fired reminder behind a permission guard. */}
+      <ReminderSweepTimer />
     </div>
   );
 }
