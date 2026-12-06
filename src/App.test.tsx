@@ -22,6 +22,11 @@ beforeEach(() => {
     if (cmd === 'get_connection') return Promise.resolve({ instance_url: 'http://localhost:1122', version: '1.22.0' });
     if (cmd === 'list_notes') return Promise.resolve([{ id: 'n1', title: 'Groceries', content: 'milk', category: 'Home', updatedAt: '2026-01-01T00:00:00.000Z', dirty: false }]);
     if (cmd === 'list_checklists') return Promise.resolve([{ id: 'l1', title: 'Errands', category: 'Home', dirty: false }]);
+    // ChecklistView reads .items off get_checklist — a null default here leaks
+    // an unhandled rejection from post-test unmount flushes (seen since the
+    // recurrence Repeat picker landed). A well-formed empty list is the honest
+    // unmocked answer; the App-level tests only assert wall/swap behavior.
+    if (cmd === 'get_checklist') return Promise.resolve({ id: '', title: '', category: '', updatedAt: null, deletedAt: null, dirty: false, completed: false, listType: 'simple', items: [], itemCount: 0, doneCount: 0 });
     if (cmd === 'list_categories') return Promise.resolve({ notes: [{ name: 'Home', path: 'Home', count: 1, level: 0 }], checklists: [] });
     if (cmd === 'sync_status') return Promise.resolve({ pending: 0, last_sync_at: '2026-01-01T00:00:00.000Z', syncing: false });
     if (cmd === 'voice_list_unsaved') return Promise.resolve([]);
