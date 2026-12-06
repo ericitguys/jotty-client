@@ -1474,6 +1474,11 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .kanban-reminder-edit button { background: transparent; border: none; text-align: left; padding: 7px 4px; border-radius: 0; font-size: 13.5px; }
 .kanban-reminder-edit button:hover { background: var(--row-hover); }
 .kanban-backdrop { position: fixed; inset: 0; z-index: 55; background: transparent; }
+/* CAPTUREPIP #23 task 1: shared Repeat preset submenu (both surfaces) —
+   mirrors the kanban-reminder-edit menu stack */
+.repeat-preset-menu { display: flex; flex-direction: column; gap: 6px; padding: 6px 10px; }
+.repeat-preset-menu button { background: transparent; border: none; text-align: left; padding: 7px 4px; border-radius: 0; font-size: 13.5px; }
+.repeat-preset-menu button:hover { background: var(--row-hover); }
 /* tier B S3 — board cards: inline edit + pills + ⋯ trigger + css ghost */
 .kanban-card-text { flex: 0 1 auto; min-width: 0; overflow-wrap: break-word; cursor: text; }
 .kanban-card > input { flex: 1 1 auto; min-width: 0; }
