@@ -191,6 +191,7 @@ pub fn run() {
             commands::set_item_est_time,
             commands::set_item_priority,
             commands::sweep_recurrence,
+            commands::fire_reminders,
             commands::delete_item,
             commands::reorder_items,
             commands::list_categories,

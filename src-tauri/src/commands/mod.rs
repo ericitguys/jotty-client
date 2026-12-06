@@ -1576,6 +1576,56 @@ pub async fn sweep_recurrence(state: tauri::State<'_, AppState>) -> Result<usize
     sweep_recurrence_inner(&conn).map_err(|e| e.to_string())
 }
 
+/// Push arm of the reminder fire (CAPTUREPIP #24, controller R2): ONLY
+/// kanban-family rows with a server_item_id get
+/// set_item_reminder(checklist_id, server_item_id, Some(datetime)) —
+/// simple-list rows NEVER push. Per-row failures are logged and skipped
+/// (non-fatal); the fired rows are already marked, so no dirty/outbox writes
+/// happen here (reminders ride server mirror, not the outbox).
+pub(crate) async fn push_notified_marks(client: &JottyClient, fired: &[crate::db::reminders::FiredReminder]) -> AppResult<usize> {
+    let mut pushed = 0usize;
+    for f in fired {
+        if !f.kanban_family || f.server_item_id.is_none() {
+            continue;
+        }
+        match client
+            .set_item_reminder(&f.checklist_id, f.server_item_id.as_deref().unwrap(), Some(&f.datetime))
+            .await
+        {
+            Ok(()) => pushed += 1,
+            Err(e) => log::warn!("reminder push {}/{} failed (non-fatal): {e}", f.checklist_id, f.server_item_id.as_deref().unwrap_or("")),
+        }
+    }
+    Ok(pushed)
+}
+
+/// Frontend reminder sweep (CAPTUREPIP #24, controller R1): fires due
+/// reminders (claim-UPDATE winners), then pushes kanban-family marks through
+/// the state client. Returns the FIRED reminders (dto camelCase) — the pushed
+/// count is logged, not returned. Mirrors sweep_recurrence's shape: one db
+/// lock, inner call, map_err to String.
+/// Inner shape for tests + reuse: fire + push against an AppState.
+pub(crate) async fn fire_reminders_inner(state: &AppState) -> crate::error::AppResult<Vec<crate::commands::dto::FiredReminderDto>> {
+    let fired = {
+        let mut conn = state.db.lock().await;
+        crate::db::reminders::fire_due_reminders(&mut conn, chrono::Utc::now())?
+    };
+    if let Some(client) = state.client.read().await.clone() {
+        match push_notified_marks(&client, &fired).await {
+            Ok(n) => log::info!("fire_reminders: fired {} reminders, pushed {} kanban marks", fired.len(), n),
+            Err(e) => log::warn!("fire_reminders push arm failed (non-fatal): {e}"),
+        }
+    }
+    Ok(fired.into_iter().map(crate::commands::dto::FiredReminderDto::from_fired).collect())
+}
+
+#[tauri::command]
+pub async fn fire_reminders(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<crate::commands::dto::FiredReminderDto>, String> {
+    fire_reminders_inner(&state).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn delete_item(
     state: tauri::State<'_, AppState>,
@@ -2647,9 +2697,97 @@ pub fn branding_desktop_remove() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{board, migrations, open, outbox};
+    use crate::db::{board, checklists, items, migrations, open, outbox};
     use crate::keys::KeyStore as _;
     use rusqlite::Connection;
+
+    // ---- Reminder fire engine (CAPTUREPIP #24) — command layer push arm ----
+
+    fn seed_reminder_item(conn: &Connection, id: &str, list_type: &str, text: &str, reminder: Option<&str>, server_item_id: Option<&str>) -> String {
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES (?1,?2,'Home',?3,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',0)",
+            rusqlite::params![id, format!("List {id}"), list_type],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO checklist_items (local_id, checklist_id, text, completed, position, dirty, reminder_datetime, server_item_id)
+             VALUES (?1,?2,?3,0,0,0,?4,?5)",
+            rusqlite::params![format!("loc-{id}"), id, text, reminder, server_item_id],
+        ).unwrap();
+        format!("loc-{id}")
+    }
+
+    #[tokio::test]
+    async fn fire_reminders_pushes_kanban_body_and_returns_fired() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let s = MockServer::start().await;
+        Mock::given(method("PUT")).and(path("/api/kanban/b1/items/srv-1/reminder"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success": true})))
+            .mount(&s).await;
+        let state = test_state_with_client(&s.uri()).await;
+        {
+            let conn = state.db.lock().await;
+            seed_reminder_item(&conn, "b1", "kanban", "card", Some("2026-01-01T09:00:00Z"), Some("srv-1"));
+        }
+        let fired = fire_reminders_inner(&state).await.unwrap();
+        assert_eq!(fired.len(), 1, "due kanban row must fire (FiredReminderDto, Review Focus 2)");
+        assert!(fired[0].kanban_family, "kanban row must be family-tagged");
+        assert_eq!(fired[0].server_item_id.as_deref(), Some("srv-1"));
+        // exactly one PUT with the row's datetime as the body (Review Focus 3)
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1, "push arm must make exactly one client call");
+        assert_eq!(reqs[0].method, "PUT", "push arm must PUT the reminder sub-route");
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body, serde_json::json!({ "datetime": "2026-01-01T09:00:00Z" }), "PUT body must be exactly {{\"datetime\": <row's datetime>}}");
+        // row marked locally
+        let conn = state.db.lock().await;
+        let notified: Option<i64> = conn.query_row("SELECT reminder_notified FROM checklist_items WHERE local_id='loc-b1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notified, Some(1), "fired kanban row must be marked reminder_notified=1");
+        let dirty: i64 = conn.query_row("SELECT dirty FROM checklist_items WHERE local_id='loc-b1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(dirty, 0, "push arm must NOT dirty the row (R2: no outbox op)");
+    }
+
+    #[tokio::test]
+    async fn fire_reminders_simple_family_zero_client_calls() {
+        use wiremock::MockServer;
+        let s = MockServer::start().await;
+        // NO PUT mock mounted: any push would 404 (and would show in requests).
+        let state = test_state_with_client(&s.uri()).await;
+        {
+            let conn = state.db.lock().await;
+            seed_reminder_item(&conn, "s1", "simple", "buy milk", Some("2026-01-01T09:00:00Z"), Some("srv-simple"));
+        }
+        let fired = fire_reminders_inner(&state).await.unwrap();
+        assert_eq!(fired.len(), 1, "simple due row still fires locally");
+        assert!(!fired[0].kanban_family, "simple list_type is NOT kanban family");
+        let reqs = s.received_requests().await.unwrap();
+        assert!(reqs.is_empty(), "simple-family row must NEVER hit the client (R2), got {} calls", reqs.len());
+    }
+
+    #[tokio::test]
+    async fn push_notified_marks_counts_kanban_and_continues_on_failure() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let s = MockServer::start().await;
+        // kanban ok route + kanban 500 route (non-fatal per-row, R2)
+        Mock::given(method("PUT")).and(path("/api/kanban/ok/items/srv-ok/reminder"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success": true})))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/kanban/bad/items/srv-bad/reminder"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&s).await;
+        let client = crate::jotty::client::JottyClient::new(&s.uri(), "ck").unwrap();
+        let mk = |lid: &str, cid: &str, sid: &str| crate::db::reminders::FiredReminder {
+            item_local_id: lid.into(), checklist_id: cid.into(), text: "t".into(),
+            list_title: "L".into(), datetime: "2026-01-01T09:00:00Z".into(),
+            kanban_family: true, server_item_id: Some(sid.into()),
+        };
+        let fired = vec![mk("l1", "ok", "srv-ok"), mk("l2", "bad", "srv-bad"), mk("l3", "ok", "srv-ok")];
+        let pushed = push_notified_marks(&client, &fired).await.unwrap();
+        assert_eq!(pushed, 2, "500 row is skipped (non-fatal) — 2 of 3 pushed");
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 3, "the failing row still attempted its PUT");
+    }
 
     // ---- AI triage (P3 Task 1) ----
 

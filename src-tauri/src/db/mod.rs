@@ -6,6 +6,7 @@ pub mod migrations;
 pub mod notes;
 pub mod outbox;
 pub mod recurrence;
+pub mod reminders;
 pub mod voice;
 
 use std::path::Path;

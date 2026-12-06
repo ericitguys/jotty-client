@@ -1,6 +1,34 @@
 //! camelCase DTOs for the Tauri command layer (Task 14).
+use crate::db::reminders::FiredReminder;
 use crate::db::{checklists, items, notes};
 use serde::Serialize;
+
+/// One reminder notification that actually fired (fire = won the claim UPDATE).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FiredReminderDto {
+    pub item_local_id: String,
+    pub checklist_id: String,
+    pub text: String,
+    pub list_title: String,
+    pub datetime: String,
+    pub kanban_family: bool,
+    pub server_item_id: Option<String>,
+}
+
+impl FiredReminderDto {
+    pub fn from_fired(f: FiredReminder) -> Self {
+        Self {
+            item_local_id: f.item_local_id,
+            checklist_id: f.checklist_id,
+            text: f.text,
+            list_title: f.list_title,
+            datetime: f.datetime,
+            kanban_family: f.kanban_family,
+            server_item_id: f.server_item_id,
+        }
+    }
+}
 
 /// Instance branding (v0.9.0): name + icon data-URL from /api/manifest.
 #[derive(Debug, Clone, Serialize)]

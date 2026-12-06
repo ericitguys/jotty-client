@@ -1,0 +1,187 @@
+//! Reminder fire engine (CAPTUREPIP #24): scan due reminder rows, claim them
+//! with a conditional UPDATE (the claim IS the fire decision — an alarm-fired
+//! fire and a sweep fire can never both win), then report the winners upward.
+//! The push arm (kanban-family rows with a server id) lives in commands/mod.rs
+//! where the state client is visible.
+
+use crate::error::AppResult;
+use chrono::{DateTime, Utc};
+use rusqlite::Connection;
+
+/// One fired reminder, reported to the command layer (which owns the push arm
+/// + the serde DTO for the frontend).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FiredReminder {
+    pub item_local_id: String,
+    pub checklist_id: String,
+    pub text: String,
+    pub list_title: String,
+    pub datetime: String,
+    /// true when the row's checklist list_type is 'kanban' or 'task'.
+    pub kanban_family: bool,
+    pub server_item_id: Option<String>,
+}
+
+const KANBAN_TYPES: &[&str] = &["kanban", "task"];
+
+/// Scan reminder rows due at `now` (reminder_datetime <= now, not yet notified,
+/// checklist not tombstoned), then claim each candidate with a conditional
+/// UPDATE gated on changes()==1 (controller R3). Only winners become
+/// FiredReminders — a concurrent fire (alarm + sweep) can never double-fire.
+pub fn fire_due_reminders(conn: &mut Connection, now: DateTime<Utc>) -> AppResult<Vec<FiredReminder>> {
+    let mut stmt = conn.prepare(
+        "SELECT ci.local_id, ci.checklist_id, ci.text, c.title, ci.reminder_datetime,
+                c.list_type, ci.server_item_id
+         FROM checklist_items ci
+         JOIN checklists c ON c.id = ci.checklist_id
+         WHERE ci.reminder_datetime IS NOT NULL
+           AND ci.reminder_datetime <= ?1
+           AND (ci.reminder_notified IS NULL OR ci.reminder_notified = 0)
+           AND c.deleted_at IS NULL",
+    )?;
+    let candidates: Vec<(String, String, String, String, String, String, Option<String>)> = stmt
+        .query_map(rusqlite::params![now.to_rfc3339()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut fired = Vec::new();
+    for (local_id, checklist_id, text, list_title, datetime, list_type, server_item_id) in candidates {
+        // Claim = fire decision (controller R3): conditional UPDATE,
+        // changes()==1 gates — losers (pre-empted by a concurrent fire) are
+        // dropped, so an alarm fire + sweep can never double-fire.
+        let claimed = conn.execute(
+            "UPDATE checklist_items SET reminder_notified=1
+             WHERE local_id=?1
+               AND (reminder_notified IS NULL OR reminder_notified=0)
+               AND reminder_datetime IS NOT NULL",
+            rusqlite::params![local_id],
+        )? == 1;
+        if !claimed {
+            continue;
+        }
+        fired.push(FiredReminder {
+            kanban_family: KANBAN_TYPES.contains(&list_type.as_str()),
+            item_local_id: local_id,
+            checklist_id,
+            text,
+            list_title,
+            datetime,
+            server_item_id,
+        });
+    }
+    Ok(fired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::checklists::{self, NewChecklist};
+    use crate::db::items::{self, NewItem};
+    use crate::db::{migrations, open};
+
+    fn db() -> Connection {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open(&dir.path().join("t.db")).unwrap();
+        std::mem::forget(dir);
+        migrations::run(&conn).unwrap();
+        conn
+    }
+
+    fn seed_item(conn: &Connection, list_type: &str, text: &str, reminder: Option<&str>, notified: Option<bool>) -> (String, String) {
+        let list = checklists::insert_local_list(conn, &NewChecklist { title: format!("List {list_type}"), category: "Home".into() }).unwrap();
+        conn.execute("UPDATE checklists SET list_type=?2 WHERE id=?1", rusqlite::params![list.id, list_type]).unwrap();
+        let it = items::insert_local(conn, &NewItem {
+            checklist_id: list.id.clone(), parent_local_id: None, text: text.into(),
+            status: None, priority: None, target_date: None,
+        }).unwrap();
+        conn.execute(
+            "UPDATE checklist_items SET server_item_id=?3, reminder_datetime=?4, reminder_notified=?5 WHERE local_id=?1",
+            rusqlite::params![
+                it.local_id, list.id,
+                Some(format!("srv-{}", if list_type == "simple" { "simple" } else { "1" })),
+                reminder, notified.map(|b| b as i64)
+            ],
+        ).unwrap();
+        (list.id, it.local_id)
+    }
+
+    #[test]
+    fn fires_due_row_and_marks_notified() {
+        let mut conn = db();
+        let (list_id, local_id) = seed_item(&conn, "kanban", "Dentist", Some("2026-01-01T09:00:00Z"), None);
+        let fired = fire_due_reminders(&mut conn, Utc::now()).unwrap();
+        assert_eq!(fired.len(), 1, "due unnotified row must fire exactly once");
+        let f = &fired[0];
+        assert_eq!(f.text, "Dentist", "fired reminder must carry the item text");
+        assert_eq!(f.list_title, "List kanban", "fired reminder must carry the list title");
+        assert_eq!(f.datetime, "2026-01-01T09:00:00Z", "fired reminder must carry the raw datetime");
+        assert_eq!(f.checklist_id, list_id, "fired reminder must carry the checklist id");
+        assert_eq!(f.item_local_id, local_id, "fired reminder must carry the item local id");
+        assert!(f.kanban_family, "'kanban' list_type is kanban family");
+        assert_eq!(f.server_item_id.as_deref(), Some("srv-1"), "kanban server id must ride the FiredReminder");
+        let notified: Option<i64> = conn.query_row("SELECT reminder_notified FROM checklist_items WHERE local_id=?1", [&local_id], |r| r.get(0)).unwrap();
+        assert_eq!(notified, Some(1), "fired row must be marked reminder_notified=1");
+    }
+
+    #[test]
+    fn second_fire_returns_empty() {
+        let mut conn = db();
+        seed_item(&conn, "kanban", "Dentist", Some("2026-01-01T09:00:00Z"), None);
+        let first = fire_due_reminders(&mut conn, Utc::now()).unwrap();
+        assert_eq!(first.len(), 1, "first sweep must fire the due row");
+        let second = fire_due_reminders(&mut conn, Utc::now()).unwrap();
+        assert!(second.is_empty(), "second sweep must be empty — idempotence fence (Review Focus 1)");
+    }
+
+    #[test]
+    fn skips_future_and_notified_and_missing() {
+        let mut conn = db();
+        seed_item(&conn, "kanban", "future", Some("2099-01-01T09:00:00Z"), None);
+        seed_item(&conn, "kanban", "already", Some("2026-01-01T09:00:00Z"), Some(true));
+        seed_item(&conn, "kanban", "no-reminder", None, None);
+        let fired = fire_due_reminders(&mut conn, Utc::now()).unwrap();
+        assert!(fired.is_empty(), "future, already-notified and NULL-reminder rows must all be skipped");
+    }
+
+    #[test]
+    fn simple_list_marked_but_not_pushed() {
+        let mut conn = db();
+        let (_, local_id) = seed_item(&conn, "simple", "buy milk", Some("2026-01-01T09:00:00Z"), None);
+        let fired = fire_due_reminders(&mut conn, Utc::now()).unwrap();
+        assert_eq!(fired.len(), 1, "simple-list due row must fire locally");
+        assert!(!fired[0].kanban_family, "simple list_type is NOT kanban family");
+        assert!(fired[0].server_item_id.is_some(), "seed has a server id — push must still skip it by family");
+        let notified: Option<i64> = conn.query_row("SELECT reminder_notified FROM checklist_items WHERE local_id=?1", [&local_id], |r| r.get(0)).unwrap();
+        assert_eq!(notified, Some(1), "simple row still gets its local mark");
+        // Push-arm zero-client-call assertion for this shape lives in the
+        // commands tests (wiremock with no PUT mounted → any call fails there).
+    }
+
+    #[test]
+    fn push_arm_uses_same_datetime() {
+        // Push-arm wiremock body assertion lives in commands/mod.rs (needs
+        // state.client); here: the engine must pass through the raw datetime.
+        let mut conn = db();
+        seed_item(&conn, "kanban", "card", Some("2026-01-01T09:00:00Z"), None);
+        let fired = fire_due_reminders(&mut conn, Utc::now()).unwrap();
+        assert_eq!(fired[0].datetime, "2026-01-01T09:00:00Z", "push arm must use exactly the row's datetime (Review Focus 3)");
+    }
+
+    #[test]
+    fn fire_predicates_cover_deleted_checklist() {
+        let mut conn = db();
+        let (list_id, _) = seed_item(&conn, "kanban", "ghost", Some("2026-01-01T09:00:00Z"), None);
+        conn.execute("UPDATE checklists SET deleted_at='2026-01-02T00:00:00Z' WHERE id=?1", [&list_id]).unwrap();
+        let fired = fire_due_reminders(&mut conn, Utc::now()).unwrap();
+        assert!(fired.is_empty(), "item on a tombstoned checklist must NOT fire");
+    }
+}
