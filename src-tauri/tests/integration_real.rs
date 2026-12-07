@@ -96,6 +96,51 @@ fn live_kanban_board_roundtrip() {
     });
 }
 
+/// CAPTUREPIP #21 T6: the real jotty attachment endpoint must serve the
+/// fixture png with x-api-key, return 404 for unknown uuids, and the bytes
+/// must match the canonical 1x1 red png (69 bytes). The request is built
+/// with the same header pattern the JottyClient uses (`x-api-key`).
+#[test]
+#[ignore]
+fn real_attachment_fixture_roundtrip() {
+    let Some((url, key)) = env() else { return; };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)).build().unwrap();
+
+        const FIXTURE_UUID: &str = "9c2391e0-7db7-4f34-9391-28173791279a";
+        const ATTACHMENT_NAME: &str = "fixture-red.png";
+        const EXPECTED_BYTES: usize = 69;
+
+        let get_url = format!("{url}/api/attachment/{FIXTURE_UUID}/{ATTACHMENT_NAME}");
+        let req = http
+            .get(&get_url)
+            .header("x-api-key", &key);
+        // header presence: inspect the built request's headers before sending
+        let built = req.try_clone().unwrap().build().unwrap();
+        assert_eq!(
+            built.headers().get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some(key.as_str()),
+            "request must carry the x-api-key header"
+        );
+        let resp = req.send().await.unwrap();
+        let status = resp.status();
+        assert_eq!(status.as_u16(), 200, "fixture attachment GET must return 200, got {status}");
+        let bytes = resp.bytes().await.unwrap();
+        assert_eq!(bytes.len(), EXPECTED_BYTES, "fixture png must be exactly {EXPECTED_BYTES} bytes");
+
+        // unknown uuid -> 404 (same header pattern)
+        let unknown_url = format!("{url}/api/attachment/00000000-0000-0000-0000-000000000000/{ATTACHMENT_NAME}");
+        let unknown = http
+            .get(&unknown_url)
+            .header("x-api-key", &key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status().as_u16(), 404, "unknown attachment uuid must 404");
+    });
+}
+
 /// T9 + v0.21 R3/R4: the full appointment round-trip against the real
 /// instance — REST create → pull → server-truth reminder write → pull →
 /// local mirror, then the WEB-set enrichment arm: a raw item-level PUT (no

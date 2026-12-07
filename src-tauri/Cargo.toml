@@ -1,11 +1,15 @@
 [package]
 name = "jotty-client"
-version = "0.35.3"
+version = "0.36.0"
 edition = "2021"
 
 [lib]
 name = "jotty_client_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = []
+headless = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
