@@ -1,4 +1,10 @@
 import Image from '@tiptap/extension-image';
+import { ReactNodeViewRenderer } from '@tiptap/react';
+import type { ReactNodeViewProps } from '@tiptap/react';
+import type { ComponentType } from 'react';
+
+import { isProxyableAttachmentSrc } from '../attachmentProxy';
+import { AttachmentImageView } from '../AttachmentImageView';
 
 // P3 task 4 — desktop Image node (portal editorConfig.ts:149-169 parity):
 // stock @tiptap/extension-image (inline: false → block, draggable, URL-only
@@ -81,5 +87,16 @@ export const JottyImage = Image.extend({
         ({ commands }) =>
           commands.insertContent({ type: this.name, attrs: options }),
     };
+  },
+
+  addNodeView() {
+    return ((props) => {
+      // Only proxyable server-relative attachment images get the React node view;
+      // everything else falls back to TipTap's default rendering byte-for-byte.
+      if (!isProxyableAttachmentSrc(props.node.attrs.src)) {
+        return null;
+      }
+      return ReactNodeViewRenderer(AttachmentImageView as unknown as ComponentType<ReactNodeViewProps<HTMLElement>>)(props);
+    }) as import('@tiptap/core').NodeViewRenderer;
   },
 });
