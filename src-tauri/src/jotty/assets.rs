@@ -216,6 +216,10 @@ fn encode_path_segment(s: &str) -> String {
 static SLOT_LOCKS: LazyLock<TokioMutex<HashMap<PathBuf, Arc<TokioMutex<()>>>>>
     = LazyLock::new(|| TokioMutex::new(HashMap::new()));
 
+/// Registry sweep trigger: past this many slots, entries no caller holds are
+/// dropped (bounded registry — recheck 2026-12-07).
+const SLOT_LOCKS_SWEEP: usize = 32;
+
 pub(crate) async fn fetch_or_cached(
     parts: Option<AttachmentClientParts<'_>>,
     cache_root: &Path,
@@ -230,6 +234,12 @@ pub(crate) async fn fetch_or_cached(
     // Serialize all work on this slot (cache read / fetch / rename).
     let slot_lock = {
         let mut map = SLOT_LOCKS.lock().await;
+        // Opportunistic sweep: strong_count == 1 means only the map holds the
+        // lock (no active or queued caller) — an orphaned entry from a pruned
+        // slot. Held-busy entries (count >= 2) survive.
+        if map.len() > SLOT_LOCKS_SWEEP {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
         map.entry(slot.clone())
             .or_insert_with(|| Arc::new(TokioMutex::new(())))
             .clone()
@@ -436,7 +446,10 @@ pub(crate) async fn prune_cache(cache_root: &Path, cap: u64) {
         }
     }
 
-    // Remove uuid directories that became empty after pruning.
+    // Remove uuid directories that became empty after pruning — DEEPEST first,
+    // so a child emptied in this pass lets its parent be removed too
+    // (recheck 2026-12-07).
+    dirs_to_check.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for dir in dirs_to_check {
         match tokio::fs::read_dir(&dir).await {
             Ok(mut rd) => match rd.next_entry().await {
@@ -464,37 +477,53 @@ pub(crate) fn register_jottyatt_protocol(
 
         let app = ctx.app_handle().clone();
         tauri::async_runtime::spawn(async move {
-            let cache_root = match app.path().app_cache_dir() {
-                Ok(dir) => dir.join("attachments"),
-                Err(e) => {
-                    log::warn!("jottyatt: app_cache_dir failed: {e}");
-                    responder.respond(not_found_response());
-                    return;
+            // ALL work runs in an inner task that RETURNS the response (never
+            // responds); the outer task awaits it and responds EXACTLY ONCE on
+            // every branch — a panic/cancellation inside the inner task
+            // surfaces as a JoinError and still produces the 404-style reply
+            // (recheck 2026-12-07).
+            let work = tauri::async_runtime::spawn(async move {
+                let cache_root = match app.path().app_cache_dir() {
+                    Ok(dir) => dir.join("attachments"),
+                    Err(e) => {
+                        log::warn!("jottyatt: app_cache_dir failed: {e}");
+                        return Err(());
+                    }
+                };
+
+                // Clone the client out of the managed state so the fetch does not
+                // hold the RwLock across the network call.
+                let client_opt = {
+                    let state = app.state::<crate::state::AppState>();
+                    let guard = state.client.read().await;
+                    guard.clone()
+                };
+                let parts = client_opt.as_ref().map(|c| c.attachment_client_parts());
+
+                Ok(match fetch_or_cached(parts, &cache_root, &r, DEFAULT_MAX_BYTES).await {
+                    Served::Bytes { data } => http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, mime_of(&r.name))
+                        .header(
+                            http::header::CACHE_CONTROL,
+                            "private, max-age=31536000, immutable",
+                        )
+                        .body(data)
+                        .unwrap_or_else(|e| {
+                            log::warn!("jottyatt: response build failed: {e}");
+                            not_found_response()
+                        }),
+                    Served::NotFound => not_found_response(),
+                })
+            });
+            let response = match work.await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(())) => not_found_response(),
+                Err(join_err) => {
+                    log::warn!("jottyatt: handler task failed: {join_err}");
+                    not_found_response()
                 }
             };
-
-            // Clone the client out of the managed state so the fetch does not
-            // hold the RwLock across the network call.
-            let client_opt = {
-                let state = app.state::<crate::state::AppState>();
-                let guard = state.client.read().await;
-                guard.clone()
-            };
-            let parts = client_opt.as_ref().map(|c| c.attachment_client_parts());
-
-            let response = match fetch_or_cached(parts, &cache_root, &r, DEFAULT_MAX_BYTES).await {
-                Served::Bytes { data } => http::Response::builder()
-                    .status(http::StatusCode::OK)
-                    .header(http::header::CONTENT_TYPE, mime_of(&r.name))
-                    .header(
-                        http::header::CACHE_CONTROL,
-                        "private, max-age=31536000, immutable",
-                    )
-                    .body(data)
-                    .unwrap(),
-                Served::NotFound => not_found_response(),
-            };
-
             responder.respond(response);
         });
     })
@@ -875,6 +904,13 @@ mod tests {
                 "status {} left a .part",
                 status
             );
+            let reqs = s.received_requests().await.unwrap();
+            assert_eq!(
+                reqs.len(),
+                1,
+                "status {} must have actually reached the server (vacuity guard)",
+                status
+            );
         }
     }
 
@@ -1146,5 +1182,49 @@ mod tests {
         let _empty_tmp = TempDir::new().unwrap();
         let empty = _empty_tmp.path().to_path_buf();
         prune_cache(&empty, 100).await;
+    }
+
+    #[tokio::test]
+    async fn slot_lock_registry_sweeps_orphaned_entries() {
+        // The per-slot lock registry is process-wide; entries no caller holds
+        // (strong_count == 1, only the map itself) must be dropped once the
+        // registry passes the sweep threshold (recheck 2026-12-07 leak fix).
+        use super::SLOT_LOCKS;
+        {
+            let mut map = SLOT_LOCKS.lock().await;
+            for i in 0..40u32 {
+                map.insert(
+                    PathBuf::from(format!("/orphan/slot-{i}")),
+                    Arc::new(tokio::sync::Mutex::new(())),
+                );
+            }
+        }
+        // 40 filler orphans + sweep fires on the next acquisition (len > 32).
+        let _tmp = TempDir::new().unwrap();
+        let cache_root = _tmp.path().to_path_buf();
+        let r = aref("sweep-probe.png");
+        let served = fetch_or_cached(None, &cache_root, &r, DEFAULT_MAX_BYTES).await;
+        assert!(matches!(served, Served::NotFound));
+
+        // Another parallel test may hold the registry lock at this instant —
+        // poll briefly instead of failing on a transient contention. Other
+        // tests' LIVE entries may legitimately exist; what must be gone are
+        // the 40 planted orphans.
+        let mut orphans_left = 40usize;
+        for _ in 0..50 {
+            if let Ok(m) = SLOT_LOCKS.try_lock() {
+                orphans_left = (0..40u32)
+                    .filter(|i| {
+                        m.contains_key(&PathBuf::from(format!("/orphan/slot-{i}")))
+                    })
+                    .count();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            orphans_left, 0,
+            "registry must sweep orphaned lock entries"
+        );
     }
 }
