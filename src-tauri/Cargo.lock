@@ -2300,6 +2300,7 @@ dependencies = [
  "jni 0.21.1",
  "keyring",
  "log",
+ "percent-encoding",
  "reqwest 0.12.28",
  "rusqlite",
  "semver",
