@@ -61,6 +61,13 @@ fn dirs_external_files() -> Option<std::path::PathBuf> {
 pub fn install_panic_hook() {
     #[cfg(target_os = "android")]
     {
+        // Bounded trace (2026-12-07 user request): the append-only trace grew
+        // unbounded in the visible external files dir since v0.30.2. Trim to
+        // the last 64 KiB on startup — recent history survives for crash
+        // forensics, the file stops growing without bound.
+        for path in base_dirs() {
+            trim_trace_file(&path, 256 * 1024, 64 * 1024);
+        }
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let payload = info
@@ -113,4 +120,54 @@ pub fn trace(msg: &str) {
 #[cfg(target_os = "android")]
 pub fn external_trace_path() -> Option<std::path::PathBuf> {
     dirs_external_files().map(|d| d.join("jotty-startup-trace.log"))
+}
+
+/// Bounded trace: when `path` exceeds `max` bytes, rewrite it keeping the LAST
+/// `keep` bytes. Missing file or I/O errors are silent no-ops (the trace must
+/// never take the app down). Cross-platform — tests exercise the logic.
+pub fn trim_trace_file(path: &std::path::Path, max: u64, keep: u64) {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return, // missing file: nothing to trim
+    };
+    let size = meta.len();
+    if size <= max || keep == 0 {
+        return;
+    }
+    // The file only ever grows by appended lines; drop everything before the
+    // last `keep` bytes so the most-recent history survives for forensics.
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let cut = bytes.len().saturating_sub(keep as usize);
+            let tail = &bytes[cut..];
+            if std::fs::write(path, tail).is_err() {
+                // leave the old file in place rather than corrupting it
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod trace_trim_tests {
+    use super::trim_trace_file;
+
+    #[test]
+    fn trims_to_tail_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("t.log");
+        std::fs::write(&p, "ABCDEF").unwrap();
+        trim_trace_file(&p, 4, 2);
+        assert_eq!(std::fs::read(&p).unwrap(), b"EF", "trim keeps the LAST bytes");
+        // idempotent: under max now, second trim is a no-op
+        trim_trace_file(&p, 4, 2);
+        assert_eq!(std::fs::read(&p).unwrap(), b"EF");
+        // under-max file untouched
+        let q = dir.path().join("small.log");
+        std::fs::write(&q, "XY").unwrap();
+        trim_trace_file(&q, 100, 2);
+        assert_eq!(std::fs::read(&q).unwrap(), b"XY");
+        // missing file: no-op, no panic
+        trim_trace_file(&dir.path().join("missing.log"), 4, 2);
+    }
 }
