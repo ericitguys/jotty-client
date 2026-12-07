@@ -73,7 +73,10 @@ fn refresh_over_jni(env: &mut jni::JNIEnv, activity: &jni::objects::JObject, jso
         .map_err(|e| crate::diag::trace(&format!("alarm-bridge: new_string(class) failed: {e}")));
     let class_name = match class_name {
         Ok(s) => s,
-        Err(_) => return,
+        // audit 2026-12-07: a failed new_string leaves a PENDING JVM exception
+        // (e.g. OOM) — returning without clearing it insta-closed the app in
+        // the 0.35.0 class of leaks. Clear before every JNI error return.
+        Err(_) => { let _ = env.exception_clear(); return; }
     };
     let load: std::result::Result<jni::objects::JClass<'_>, jni::errors::Error> = (|| {
         let class_obj = env
@@ -114,6 +117,7 @@ fn refresh_over_jni(env: &mut jni::JNIEnv, activity: &jni::objects::JObject, jso
     let jjson = match env.new_string(json) {
         Ok(s) => s,
         Err(e) => {
+            let _ = env.exception_clear();
             crate::diag::trace(&format!("alarm-bridge: new_string failed: {e}"));
             return;
         }

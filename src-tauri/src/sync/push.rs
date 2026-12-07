@@ -369,16 +369,15 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                     outbox::mark_done(conn, op.seq)?;
                     stats.pushed += 1;
                 }
-                Err(AppError::Api { status: 404, .. })
-                | Err(AppError::Api { status: 409, .. })
-                | Err(AppError::Api { status: 410, .. })
                 // client-error refusals are permanent for this op as-written:
                 // 400 "Permission denied" (shared item the api user can't edit,
                 // vanished grant, ...) would otherwise stay pending forever AND
                 // the FIFO stop below would block every op queued behind it.
-                | Err(AppError::Api { status: 400, .. })
-                | Err(AppError::Api { status: 403, .. }) => {
-                    outbox::mark_conflict(conn, op.seq, &format!("{:?}", AppError::Api { status: 0, body: "gone".into() }))?;
+                // The REAL status/body ride the stored error (audit 2026-12-07:
+                // the synthesized Api{status:0, "gone"} placeholder discarded
+                // them, leaving the conflict UI without an actionable reason).
+                Err(e) if matches!(&e, AppError::Api { status: 400 | 403 | 404 | 409 | 410, .. }) => {
+                    outbox::mark_conflict(conn, op.seq, &e.to_string())?;
                     stats.conflicts += 1;
                 }
                 Err(e) if e.to_string().starts_with("unknown op") => {
@@ -932,6 +931,31 @@ mod tests {
         assert_eq!(stats.conflicts, 1, "400 must be a conflict, not a transient retry");
         assert_eq!(stats.pushed, 1, "the op behind the refused head must still replay");
         assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn conflict_error_records_the_real_response_not_a_placeholder() {
+        // Audit 2026-12-07 M3: the gone-arm synthesized Api{status:0, body:"gone"}
+        // as the stored conflict error, discarding the server's real status/body
+        // — the conflict UI showed 'Api { status: 0, body: "gone" }' with no
+        // actionable reason. The stored last_error must carry the REAL response.
+        let s = MockServer::start().await;
+        Mock::given(method("PUT")).and(path("/api/checklists/cl-1"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("{\"error\":\"Item not found\"}"))
+            .mount(&s).await;
+        let mut conn = db();
+        outbox::enqueue(&conn, "update", "checklist", "cl-1",
+            &serde_json::json!({"title":"T","category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.conflicts, 1, "404 must be a conflict");
+        let last_error: Option<String> = conn.query_row(
+            "SELECT last_error FROM outbox WHERE entity_id='cl-1' AND state='conflict'", [], |r| r.get(0),
+        ).unwrap();
+        let err = last_error.expect("a conflicted op must carry its error");
+        assert!(err.contains("404"), "the real server status must survive in last_error, got: {err}");
+        assert!(err.contains("Item not found"), "the real server body must survive in last_error, got: {err}");
+        assert!(!err.contains("status: 0"), "the placeholder Api{{status:0, gone}} form must be gone, got: {err}");
     }
 
     #[tokio::test]

@@ -22,6 +22,10 @@ export function useAutosave<T>(save: (v: T) => Promise<void>, delayMs = 800) {
   }, []);
 
   const set = (v: T) => {
+    // Mirror into latest NOW (audit 2026-12-07 M4): a flush can arrive in the
+    // same task, before React commits + runs the mirror effect — the ref must
+    // already carry the newest value or an explicit Save persists one stale.
+    latest.current = v;
     setValue(v);
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(async () => {

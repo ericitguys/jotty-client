@@ -146,10 +146,15 @@ fn merge_board_reminders(conn: &mut Connection, board_id: &str, board: &KanbanBo
                 r.server_item_id.as_deref() == Some(sid.as_str()) && !claimed.contains(&r.local_id)
             });
         }
-        // (b) DFS index-path fallback (same convention as reconcile's flatten)
+        // (b) DFS index-path fallback (same convention as reconcile's flatten).
+        // The snapshot TEXT must agree (audit 2026-12-07): a stored path alone
+        // is never an identity match — upstream inserts at index 0, so id-less
+        // cards drift between pulls and a bare path match binds the NEIGHBOR.
         if target.is_none() {
             target = rows.iter().find(|r| {
-                r.server_path.as_deref() == Some(index_path.as_str()) && !claimed.contains(&r.local_id)
+                r.server_path.as_deref() == Some(index_path.as_str())
+                    && r.text == srv.text
+                    && !claimed.contains(&r.local_id)
             });
         }
         // (c) adopt class: unclaimed, no stable id, clean, same text
@@ -243,6 +248,68 @@ mod tests {
 
     fn note_json(id: &str, title: &str, updated: &str) -> serde_json::Value {
         serde_json::json!({"id": id, "title": title, "category": "Home", "content": "c", "createdAt": "2024-01-01T00:00:00.000Z", "updatedAt": updated})
+    }
+
+    #[test]
+    fn enrichment_never_binds_by_stale_index_path_alone() {
+        use crate::jotty::models::ServerReminder;
+        // Audit 2026-12-07 M2: enrichment arm (b) matched rows by the STORED
+        // server_path ALONE. Upstream inserts new cards at index 0, shifting
+        // every id-less card between pulls — a stale stored path then bound
+        // the NEIGHBOR row: wrong card enriched/cleared, real card missed.
+        // Identity law (v0.25.1): a stored path alone is never a match; the
+        // snapshot text at that path must agree.
+        let mut conn = db();
+        let board_id = {
+            let list = checklists::insert_local_list(&conn, &checklists::NewChecklist {
+                title: "Board".into(), category: "Home".into(),
+            }).unwrap();
+            conn.execute("UPDATE checklists SET list_type='kanban' WHERE id=?1", rusqlite::params![list.id]).unwrap();
+            list.id
+        };
+        // local rows carry the PRE-SHIFT stored paths (id-less cards)
+        let alpha_local_id = {
+            let it = items::insert_local(&conn, &items::NewItem {
+                checklist_id: board_id.clone(), parent_local_id: None, text: "Alpha".into(),
+                status: None, priority: None, target_date: None,
+            }).unwrap();
+            conn.execute("UPDATE checklist_items SET server_path='0', dirty=0 WHERE local_id=?1", rusqlite::params![it.local_id]).unwrap();
+            it.local_id
+        };
+        let beta_local_id = {
+            let it = items::insert_local(&conn, &items::NewItem {
+                checklist_id: board_id.clone(), parent_local_id: None, text: "Beta".into(),
+                status: None, priority: None, target_date: None,
+            }).unwrap();
+            conn.execute(
+                "UPDATE checklist_items SET server_path='1', dirty=0, reminder_datetime='2026-01-05T00:00:00Z' WHERE local_id=?1",
+                rusqlite::params![it.local_id],
+            ).unwrap();
+            it.local_id
+        };
+        // the board as the server serves it NOW: a card was inserted at 0,
+        // shifting Alpha to 1 and Beta to 2
+        let board = KanbanBoard {
+            id: board_id.clone(),
+            items: vec![
+                ServerKanbanItem { id: None, text: "Newbie".into(),
+                    reminder: Some(ServerReminder { datetime: "2099-01-01T00:00:00Z".into(), notified: None }),
+                    ..Default::default() },
+                ServerKanbanItem { id: None, text: "Alpha".into(), ..Default::default() },
+                ServerKanbanItem { id: None, text: "Beta".into(),
+                    reminder: Some(ServerReminder { datetime: "2099-01-02T00:00:00Z".into(), notified: Some(true) }),
+                    ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        merge_board_reminders(&mut conn, &board_id, &board).unwrap();
+        let reminder_of = |id: &str| -> Option<String> {
+            conn.query_row("SELECT reminder_datetime FROM checklist_items WHERE local_id=?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(reminder_of(&alpha_local_id), None,
+            "Alpha must NOT take the NEW card's shift-mate reminder by stale path '0'");
+        assert_eq!(reminder_of(&beta_local_id).as_deref(), Some("2099-01-02T00:00:00Z"),
+            "Beta must be bound at its TRUE position (index 2, by same-text adopt), not cleared via the shifted path '1'");
     }
 
     #[tokio::test]

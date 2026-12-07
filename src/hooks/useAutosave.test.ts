@@ -33,4 +33,24 @@ describe('useAutosave', () => {
     await act(async () => {});
     expect(save).toHaveBeenCalledTimes(1);
   });
+
+  it('flush saves the newest value even when called before React commits it', async () => {
+    // Audit 2026-12-07 M4: flush cancelled the pending debounce (which carries
+    // the fresh value) and saved latest.current — a ref mirrored only in the
+    // commit effect. A setValue racing an explicit Save inside ONE task
+    // (before React runs effects) then saved one edit STALE. The update below
+    // is deliberately outside act(): no await/act boundary before flush, so
+    // the effect cannot have mirrored it (intentional act warning).
+    const save = vi.fn(async () => {});
+    const { result } = renderHook(() => useAutosave(save, 800));
+    act(() => result.current.setValue({ title: 't', content: 'v1' }));
+    result.current.setValue({ title: 't', content: 'v2' });
+    await act(async () => { await result.current.flush(); });
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledWith({ title: 't', content: 'v2' });
+    // the cancelled debounce (carrying v2) must not double-save
+    act(() => vi.advanceTimersByTime(2000));
+    await act(async () => {});
+    expect(save).toHaveBeenCalledTimes(1);
+  });
 });

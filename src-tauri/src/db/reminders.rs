@@ -24,6 +24,25 @@ pub struct FiredReminder {
 
 const KANBAN_TYPES: &[&str] = &["kanban", "task"];
 
+/// The claim update IS the fire decision (controller R3): a conditional UPDATE
+/// gated on changes()==1 means losers (pre-empted by a concurrent fire) are
+/// dropped, so an alarm fire + sweep can never double-fire. It also
+/// RE-CHECKS due-at-claim-time (audit 2026-12-07): the SELECT is only a
+/// scan-time snapshot — a candidate rescheduled to the future between the two
+/// must NOT fire (the old unpredicated claim would fire it once, mark it
+/// notified, and kill the REAL future reminder).
+fn claim_if_still_due(conn: &Connection, local_id: &str, now_rfc3339: &str) -> AppResult<bool> {
+    let claimed = conn.execute(
+        "UPDATE checklist_items SET reminder_notified=1
+         WHERE local_id=?1
+           AND (reminder_notified IS NULL OR reminder_notified=0)
+           AND reminder_datetime IS NOT NULL
+           AND reminder_datetime <= ?2",
+        rusqlite::params![local_id, now_rfc3339],
+    )? == 1;
+    Ok(claimed)
+}
+
 /// Scan reminder rows due at `now` (reminder_datetime <= now, not yet notified,
 /// checklist not tombstoned), then claim each candidate with a conditional
 /// UPDATE gated on changes()==1 (controller R3). Only winners become
@@ -53,19 +72,15 @@ pub fn fire_due_reminders(conn: &mut Connection, now: DateTime<Utc>) -> AppResul
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
+    let now_rfc3339 = now.to_rfc3339();
     let mut fired = Vec::new();
     for (local_id, checklist_id, text, list_title, datetime, list_type, server_item_id) in candidates {
         // Claim = fire decision (controller R3): conditional UPDATE,
         // changes()==1 gates — losers (pre-empted by a concurrent fire) are
-        // dropped, so an alarm fire + sweep can never double-fire.
-        let claimed = conn.execute(
-            "UPDATE checklist_items SET reminder_notified=1
-             WHERE local_id=?1
-               AND (reminder_notified IS NULL OR reminder_notified=0)
-               AND reminder_datetime IS NOT NULL",
-            rusqlite::params![local_id],
-        )? == 1;
-        if !claimed {
+        // dropped, so an alarm fire + sweep can never double-fire. The claim
+        // also re-checks due-at-claim-time (audit 2026-12-07) — the SELECT was
+        // only a scan-time snapshot.
+        if !claim_if_still_due(conn, &local_id, &now_rfc3339)? {
             continue;
         }
         fired.push(FiredReminder {
@@ -259,5 +274,43 @@ mod tests {
         conn.execute("UPDATE checklists SET deleted_at='2026-01-02T00:00:00Z' WHERE id=?1", [&list_id]).unwrap();
         let hints = next_unserved_reminders(&conn, Utc::now(), 10).unwrap();
         assert!(hints.is_empty(), "past, notified, NULL-datetime and tombstoned rows must ALL be excluded; got {hints:?}");
+    }
+
+    // ---- Audit 2026-12-07 M1: the claim must RE-CHECK due-at-fire-time -------
+    // The SELECT filters candidates at scan time; the claim UPDATE is the fire
+    // decision. A candidate rescheduled to the FUTURE between the two (another
+    // surface's edit, a sync write) must NOT win the claim — the old UPDATE had
+    // no datetime predicate, so the stale scan fired once AND killed the real
+    // future reminder by marking it notified.
+
+    #[test]
+    fn claim_recheck_rejects_row_rescheduled_to_future() {
+        let conn = db();
+        let (_, local_id) = seed_item(&conn, "kanban", "dentist", Some("2026-01-01T09:00:00Z"), None);
+        // the racing interference: between SELECT and claim, the reminder moved
+        conn.execute(
+            "UPDATE checklist_items SET reminder_datetime='2099-01-01T09:00:00Z' WHERE local_id=?1",
+            rusqlite::params![local_id],
+        ).unwrap();
+        let claimed = claim_if_still_due(&conn, &local_id, "2026-01-01T09:00:00Z").unwrap();
+        assert!(!claimed, "a row no longer due at claim time must not claim");
+        let notified: Option<i64> = conn.query_row(
+            "SELECT reminder_notified FROM checklist_items WHERE local_id=?1",
+            [&local_id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(notified, None, "the rescheduled reminder must stay unnotified so the REAL future one can fire");
+    }
+
+    #[test]
+    fn claim_recheck_accepts_still_due_row() {
+        let conn = db();
+        let (_, local_id) = seed_item(&conn, "kanban", "dentist", Some("2026-01-01T09:00:00Z"), None);
+        let claimed = claim_if_still_due(&conn, &local_id, "2026-01-01T09:00:00Z").unwrap();
+        assert!(claimed, "a row still due at claim time must claim (the == now boundary included)");
+        let notified: Option<i64> = conn.query_row(
+            "SELECT reminder_notified FROM checklist_items WHERE local_id=?1",
+            [&local_id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(notified, Some(1), "claimed row is marked notified");
     }
 }
