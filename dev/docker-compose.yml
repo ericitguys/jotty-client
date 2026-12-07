@@ -1,6 +1,8 @@
 services:
   jotty:
-    image: ghcr.io/fccview/jotty:latest
+    # CAPTUREPIP #21 (2026-10-01 design P0): attachment serving needs 1.29.1+;
+    # PINNED (was `latest` — a floating tag drifts the harness silently).
+    image: ghcr.io/fccview/jotty:1.29.1
     container_name: jotty-desktop-test
     ports:
       - "1122:3000"
