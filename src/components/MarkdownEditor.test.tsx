@@ -76,4 +76,73 @@ describe('MarkdownEditor', () => {
     expect(document.querySelectorAll('.md-preview .diagram-svg-wrap')).toHaveLength(0);
     expect(document.querySelectorAll('.md-preview .diagram-placeholder')).toHaveLength(0);
   });
+
+  // --- CAPTUREPIP #21 P2: attachment src decoration in preview ---
+
+  describe('attachment src decoration', () => {
+    const attachmentMd = (src: string, alt = 'img') => `![${alt}](${src})`;
+
+    it('decorates proxyable /api/attachment/... image srcs to jottyatt', async () => {
+      const u = '550e8400-e29b-41d4-a716-446655440000';
+      render(<MarkdownEditor value={attachmentMd(`/api/attachment/${u}/photo.png`)} onChange={() => {}} editor={null} preview />);
+      const img = await waitFor(() => {
+        const el = document.querySelector('.md-preview img');
+        expect(el).toBeTruthy();
+        return el as HTMLImageElement;
+      });
+      expect(img.getAttribute('src')).toBe(`jottyatt://att/${u}/photo.png`);
+      expect(img.dataset.jottyattSrc).toBe(`/api/attachment/${u}/photo.png`);
+      expect(img.dataset.attDone).toBe('true');
+    });
+
+    it('leaves non-proxyable https:// images untouched', async () => {
+      render(<MarkdownEditor value={attachmentMd('https://example.com/photo.png')} onChange={() => {}} editor={null} preview />);
+      const img = await waitFor(() => {
+        const el = document.querySelector('.md-preview img');
+        expect(el).toBeTruthy();
+        return el as HTMLImageElement;
+      });
+      expect(img.getAttribute('src')).toBe('https://example.com/photo.png');
+      expect(img.dataset.attDone).toBeUndefined();
+    });
+
+    it('does not double-decorate on rerender', async () => {
+      const u = '550e8400-e29b-41d4-a716-446655440000';
+      const md = attachmentMd(`/api/attachment/${u}/photo.png`);
+      const { rerender } = render(<MarkdownEditor value={md} onChange={() => {}} editor={null} preview />);
+      const img = await waitFor(() => {
+        const el = document.querySelector('.md-preview img');
+        expect(el).toBeTruthy();
+        return el as HTMLImageElement;
+      });
+      const firstSrc = img.getAttribute('src');
+      expect(firstSrc).toBe(`jottyatt://att/${u}/photo.png`);
+      rerender(<MarkdownEditor value={md} onChange={() => {}} editor={null} preview />);
+      await waitFor(() => expect(document.querySelector('.md-preview img')?.getAttribute('src')).toBe(firstSrc));
+      expect(firstSrc).not.toContain('jottyatt://jottyatt://');
+    });
+
+    it('error shows a retry chip; click adds ?r= buster without changing preview text', async () => {
+      const u = '550e8400-e29b-41d4-a716-446655440000';
+      const md = `before\n\n![img](/api/attachment/${u}/photo.png)\n\nafter`;
+      const dateNow = vi.spyOn(Date, 'now').mockReturnValue(12345678);
+      render(<MarkdownEditor value={md} onChange={() => {}} editor={null} preview />);
+      const img = await waitFor(() => {
+        const el = document.querySelector('.md-preview img');
+        expect(el).toBeTruthy();
+        return el as HTMLImageElement;
+      });
+      const originalText = document.querySelector('.md-preview')?.textContent;
+      fireEvent.error(img);
+      const chip = await screen.findByText('image unavailable — retry');
+      expect(chip).toBeInTheDocument();
+      fireEvent.click(chip);
+      await waitFor(() => {
+        expect(screen.queryByText('image unavailable — retry')).toBeNull();
+      });
+      expect(img.getAttribute('src')).toBe(`jottyatt://att/${u}/photo.png?r=12345678`);
+      expect(document.querySelector('.md-preview')?.textContent).toBe(originalText);
+      dateNow.mockRestore();
+    });
+  });
 });

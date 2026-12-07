@@ -3,6 +3,7 @@ import type { Editor } from '@tiptap/core';
 import hljs from 'highlight.js/lib/core';
 import markdown from 'highlight.js/lib/languages/markdown';
 import { convertMarkdownToHtml } from '../editor/markdown';
+import { decorateAttachmentSrc, isProxyableAttachmentSrc } from '../editor/attachmentProxy';
 import { enhanceDiagramFragment, renderMermaidToSvg } from './diagrams/diagramUtils';
 
 // R12 (plan): the desktop consolidates on highlight.js (the TipTap code-block
@@ -99,17 +100,60 @@ export default function MarkdownEditor({
 // The walk is idempotent (data-diagram-done / data-diagram-mermaid flags)
 // and every injection re-checks node connectivity, so re-renders and
 // double-mounts never double-render.
+
+// CAPTUREPIP #21 P2: idempotent attachment-src decoration for the markdown
+// preview. DISPLAY-ONLY — this walk never writes back into the doc model.
+function decorateAttachmentImages(container: HTMLElement) {
+  const imgs = container.querySelectorAll<HTMLImageElement>('img[src^="/api/attachment/"]');
+  imgs.forEach((img) => {
+    if (img.hasAttribute('data-att-done')) return;
+    const original = img.getAttribute('src') ?? '';
+    if (!isProxyableAttachmentSrc(original)) return;
+    const decorated = decorateAttachmentSrc(original);
+    if (!decorated) return;
+    img.dataset.jottyattSrc = original;
+    img.src = decorated;
+    img.setAttribute('data-att-done', 'true');
+    img.onerror = () => {
+      const chip = document.createElement('span');
+      chip.className = 'jotty-att-chip';
+      chip.textContent = 'image unavailable — retry';
+      chip.setAttribute('role', 'button');
+      chip.onclick = () => {
+        const base = img.dataset.jottyattSrc;
+        if (base) {
+          const redecorated = decorateAttachmentSrc(base);
+          if (redecorated) {
+            img.src = `${redecorated}?r=${Date.now()}`;
+          }
+        }
+        chip.remove();
+      };
+      img.after(chip);
+    };
+  });
+}
+
 function MarkdownPreview({ value }: { value: string }) {
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!containerRef.current) return;
-    enhanceDiagramFragment(containerRef.current, {
-      renderMermaid: (code) => renderMermaidToSvg(code),
-    }).catch(() => {
-      // The walk itself never rejects (per-block try/catch), but a full
-      // rejection must never take the preview down.
-    });
+    (async () => {
+      try {
+        await enhanceDiagramFragment(containerRef.current!, {
+          renderMermaid: (code) => renderMermaidToSvg(code),
+        });
+      } catch {
+        // The diagram walk itself never rejects (per-block try/catch), but
+        // a full rejection must never take the preview down.
+      }
+      try {
+        decorateAttachmentImages(containerRef.current!);
+      } catch {
+        // Attachment decoration must never take the preview down.
+      }
+    })();
   }, [value]);
 
   return (
