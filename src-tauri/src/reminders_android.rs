@@ -60,14 +60,57 @@ pub(crate) fn arm_scheduler_from_db(handle: tauri::AppHandle) {
 #[cfg(target_os = "android")]
 fn refresh_over_jni(env: &mut jni::JNIEnv, activity: &jni::objects::JObject, json: &str) {
     use jni::objects::JValue;
-    // The activity IS a valid Context (MainActivity extends WryActivity).
-    let class = match env.find_class("page/jotty/desktop/ReminderScheduler") {
+    // v0.35.1 diag-trace lesson: JNIEnv::find_class from inside the wry
+    // dispatch closure resolves via the CALLER-T Thread context class
+    // loader, which cannot see APK app classes (page.jotty.desktop.*) —
+    // find_class("page/jotty/desktop/ReminderScheduler") throws
+    // NoClassDefFoundError, and the pending exception (if not cleared)
+    // propagates on return and kills the app on the main thread. Instead:
+    // getClass().getClassLoader().loadClass(...) on the ACTIVITY object,
+    // which uses the app's PathClassLoader and always finds app classes.
+    let class_name = env
+        .new_string("page.jotty.desktop.ReminderScheduler")
+        .map_err(|e| crate::diag::trace(&format!("alarm-bridge: new_string(class) failed: {e}")));
+    let class_name = match class_name {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let load: std::result::Result<jni::objects::JClass<'_>, jni::errors::Error> = (|| {
+        let class_obj = env
+            .call_method(
+                activity,
+                "getClass",
+                "()Ljava/lang/Class;",
+                &[],
+            )?
+            .l()?;
+        let loader = env
+            .call_method(
+                &class_obj,
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
+            .l()?;
+        let cls = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&class_name)],
+            )?
+            .l()?;
+        Ok(jni::objects::JClass::from(cls))
+    })();
+    let class = match load {
         Ok(c) => c,
         Err(e) => {
-            crate::diag::trace(&format!("alarm-bridge: find_class failed: {e}"));
+            let _ = env.exception_clear();
+            crate::diag::trace(&format!("alarm-bridge: loadClass via activity loader failed: {e}"));
             return;
         }
     };
+    let _ = env.exception_clear();
     let jjson = match env.new_string(json) {
         Ok(s) => s,
         Err(e) => {
@@ -82,6 +125,7 @@ fn refresh_over_jni(env: &mut jni::JNIEnv, activity: &jni::objects::JObject, jso
         &[JValue::Object(activity), JValue::Object(&jjson)],
     );
     if let Err(e) = r {
+        let _ = env.exception_clear();
         crate::diag::trace(&format!("alarm-bridge: ReminderScheduler.refresh failed: {e}"));
     } else {
         crate::diag::trace("alarm-bridge: refresh ok");
