@@ -1,4 +1,5 @@
 use crate::error::{AppError, AppResult};
+use crate::jotty::assets::AttachmentClientParts;
 use crate::jotty::models::{Categories, Created, Health, KanbanBoard, ServerChecklist, ServerNote, ServerStatus, UserPrefs, WebManifest};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -66,8 +67,16 @@ pub(crate) fn is_local(url: &reqwest::Url) -> bool {
 }
 
 impl JottyClient {
-    pub(crate) async fn attachment_request_parts(&self) -> (String, String) {
-        (self.base_url.clone(), self.api_key.clone())
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub(crate) fn attachment_client_parts(&self) -> AttachmentClientParts<'_> {
+        AttachmentClientParts {
+            http: self.http_client(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+        }
     }
 
     pub fn new(base_url: &str, api_key: &str) -> AppResult<Self> {
