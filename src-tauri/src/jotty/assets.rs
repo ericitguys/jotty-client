@@ -1,6 +1,18 @@
 #![allow(dead_code)]
 
-use percent_encoding::percent_decode_str;
+use percent_encoding::{percent_decode_str, percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+use tauri::Manager;
+
+/// Default 30 MiB ceiling for attachment fetch bodies.
+pub(crate) const DEFAULT_MAX_BYTES: usize = 30 * 1024 * 1024;
+
+const PATH_SEGMENT_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachmentRef {
@@ -125,10 +137,296 @@ pub(crate) fn cache_path(base: &std::path::Path, r: &AttachmentRef) -> Option<st
     Some(joined)
 }
 
+#[derive(Debug)]
+pub(crate) enum Served {
+    Bytes { data: Vec<u8>, from_cache: bool },
+    NotFound,
+}
+
+fn slot_path(cache_root: &Path, r: &AttachmentRef) -> PathBuf {
+    cache_root.join(r.item_uuid.to_ascii_lowercase()).join(&r.name)
+}
+
+fn part_path(slot: &Path) -> PathBuf {
+    let mut p = slot.to_path_buf();
+    let mut part_name = slot
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    part_name.push_str(".part");
+    p.set_file_name(part_name);
+    p
+}
+
+async fn stale_or_notfound(slot: &Path) -> Served {
+    match tokio::fs::read(slot).await {
+        Ok(data) => Served::Bytes {
+            data,
+            from_cache: true,
+        },
+        Err(_) => Served::NotFound,
+    }
+}
+
+fn encode_path_segment(s: &str) -> String {
+    percent_encode(s.as_bytes(), PATH_SEGMENT_SET).to_string()
+}
+
+pub(crate) async fn fetch_or_cached(
+    parts: Option<(String, String)>,
+    cache_root: &Path,
+    r: &AttachmentRef,
+    max_bytes: usize,
+) -> Served {
+    let slot = slot_path(cache_root, r);
+
+    // HIT: serve the existing slot directly.
+    if let Ok(data) = tokio::fs::read(&slot).await {
+        return Served::Bytes {
+            data,
+            from_cache: true,
+        };
+    }
+
+    let (base_url, api_key) = match parts {
+        Some(p) => p,
+        None => return Served::NotFound,
+    };
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("fetch_or_cached: failed to build http client: {e}");
+            return stale_or_notfound(&slot).await;
+        }
+    };
+
+    let url = format!(
+        "{}/api/attachment/{}/{}",
+        base_url.trim_end_matches('/'),
+        r.item_uuid,
+        encode_path_segment(&r.name)
+    );
+
+    let mut resp = match client.get(&url).header("x-api-key", api_key).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!("fetch_or_cached: transport error for {}: {e}", r.name);
+            return stale_or_notfound(&slot).await;
+        }
+    };
+
+    if !resp.status().is_success() {
+        return stale_or_notfound(&slot).await;
+    }
+
+    let part = part_path(&slot);
+    if let Some(parent) = part.parent() {
+        if let Err(e) = tokio::fs::create_dir_all(parent).await {
+            log::warn!("fetch_or_cached: create dir for .part failed: {e}");
+            return stale_or_notfound(&slot).await;
+        }
+    }
+
+    let mut file = match tokio::fs::File::create(&part).await {
+        Ok(f) => f,
+        Err(e) => {
+            log::warn!("fetch_or_cached: create .part failed: {e}");
+            return stale_or_notfound(&slot).await;
+        }
+    };
+
+    let mut total: usize = 0;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                total += chunk.len();
+                if total > max_bytes {
+                    drop(file);
+                    if let Err(e) = tokio::fs::remove_file(&part).await {
+                        log::warn!("fetch_or_cached: cleanup oversize .part failed: {e}");
+                    }
+                    return stale_or_notfound(&slot).await;
+                }
+                if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await {
+                    drop(file);
+                    if let Err(e2) = tokio::fs::remove_file(&part).await {
+                        log::warn!("fetch_or_cached: cleanup .part after write error: {e2}");
+                    }
+                    log::warn!("fetch_or_cached: write .part failed: {e}");
+                    return stale_or_notfound(&slot).await;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                drop(file);
+                if let Err(e2) = tokio::fs::remove_file(&part).await {
+                    log::warn!("fetch_or_cached: cleanup .part after stream error: {e2}");
+                }
+                log::warn!("fetch_or_cached: stream error for {}: {e}", r.name);
+                return stale_or_notfound(&slot).await;
+            }
+        }
+    }
+
+    drop(file);
+
+    if total == 0 {
+        if let Err(e) = tokio::fs::remove_file(&part).await {
+            log::warn!("fetch_or_cached: cleanup empty .part failed: {e}");
+        }
+        return stale_or_notfound(&slot).await;
+    }
+
+    if let Err(e) = tokio::fs::rename(&part, &slot).await {
+        log::warn!("fetch_or_cached: rename .part failed: {e}");
+        if let Err(e2) = tokio::fs::remove_file(&part).await {
+            log::warn!("fetch_or_cached: cleanup .part after rename failed: {e2}");
+        }
+        return stale_or_notfound(&slot).await;
+    }
+
+    let data = match tokio::fs::read(&slot).await {
+        Ok(d) => d,
+        Err(e) => {
+            log::warn!("fetch_or_cached: read new slot failed: {e}");
+            return Served::NotFound;
+        }
+    };
+
+    Served::Bytes {
+        data,
+        from_cache: false,
+    }
+}
+
+pub(crate) async fn prune_cache(cache_root: &Path, cap: u64) {
+    if !cache_root.exists() {
+        return;
+    }
+
+    let mut entries = match tokio::fs::read_dir(cache_root).await {
+        Ok(e) => e,
+        Err(e) => {
+            log::warn!(
+                "prune_cache: read_dir {} failed: {e}",
+                cache_root.display()
+            );
+            return;
+        }
+    };
+
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => {
+                log::warn!("prune_cache: next_entry failed: {e}");
+                continue;
+            }
+        };
+
+        let meta = match entry.metadata().await {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("prune_cache: metadata failed: {e}");
+                continue;
+            }
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let size = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total += size;
+        files.push((entry.path(), size, mtime));
+    }
+
+    if total <= cap {
+        return;
+    }
+
+    files.sort_by(|a, b| a.2.cmp(&b.2));
+
+    for (path, size, _) in files {
+        if total <= cap {
+            break;
+        }
+        if let Err(e) = tokio::fs::remove_file(&path).await {
+            log::warn!("prune_cache: failed to remove {}: {e}", path.display());
+            continue;
+        }
+        total -= size;
+    }
+}
+
+pub(crate) fn register_jottyatt_protocol(
+    b: tauri::Builder<tauri::Wry>,
+) -> tauri::Builder<tauri::Wry> {
+    b.register_uri_scheme_protocol("jottyatt", |ctx, request| {
+        let uri = request.uri().to_string();
+        let Some(r) = parse_jottyatt_request(&uri) else {
+            return not_found_response();
+        };
+
+        let app = ctx.app_handle();
+        let cache_root = match app.path().app_cache_dir() {
+            Ok(dir) => dir.join("attachments"),
+            Err(e) => {
+                log::warn!("jottyatt: app_cache_dir failed: {e}");
+                return not_found_response();
+            }
+        };
+
+        let parts = {
+            let state = app.state::<crate::state::AppState>();
+            let guard = tauri::async_runtime::block_on(state.client.read());
+            match guard.as_ref() {
+                Some(c) => Some(tauri::async_runtime::block_on(c.attachment_request_parts())),
+                None => None,
+            }
+        };
+
+        match tauri::async_runtime::block_on(fetch_or_cached(
+            parts,
+            &cache_root,
+            &r,
+            DEFAULT_MAX_BYTES,
+        )) {
+            Served::Bytes { data, .. } => http::Response::builder()
+                .status(http::StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, mime_of(&r.name))
+                .header(
+                    http::header::CACHE_CONTROL,
+                    "private, max-age=31536000, immutable",
+                )
+                .body(data)
+                .unwrap(),
+            Served::NotFound => not_found_response(),
+        }
+    })
+}
+
+fn not_found_response() -> http::Response<Vec<u8>> {
+    http::Response::builder()
+        .status(http::StatusCode::NOT_FOUND)
+        .body(Vec::new())
+        .unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use tempfile::TempDir;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
     const UUID_UPPER: &str = "550E8400-E29B-41D4-A716-446655440000";
@@ -271,5 +569,263 @@ mod tests {
 
         bad.name = "sub/photo.png".into();
         assert_eq!(cache_path(&base, &bad), None);
+    }
+
+    // ---- CAPTUREPIP #21 P1: cache/fetch/stale/prune tests ------------------
+
+    const A_UUID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    fn aref(name: &str) -> AttachmentRef {
+        AttachmentRef {
+            item_uuid: A_UUID.into(),
+            name: name.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn miss_fetches_and_serves_bytes_not_from_cache() {
+        let s = MockServer::start().await;
+        let body = b"attachment-bytes".to_vec();
+        let r = aref("photo.png");
+        let expected_path = format!("/api/attachment/{}/photo.png", A_UUID);
+        Mock::given(method("GET"))
+            .and(path(&expected_path))
+            .and(header("x-api-key", "ak_test"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&s)
+            .await;
+
+        let _tmp = TempDir::new().unwrap();
+        let cache_root = _tmp.path().to_path_buf();
+        let served = fetch_or_cached(
+            Some((s.uri(), "ak_test".into())),
+            &cache_root,
+            &r,
+            DEFAULT_MAX_BYTES,
+        )
+        .await;
+        match served {
+            Served::Bytes {
+                data,
+                from_cache,
+            } => {
+                assert_eq!(data, body);
+                assert!(!from_cache);
+            }
+            other => panic!("expected Bytes, got {:?}", other),
+        }
+
+        let slot = cache_root.join(A_UUID).join("photo.png");
+        assert_eq!(tokio::fs::read(&slot).await.unwrap(), body);
+        assert!(!slot.with_extension("part").exists());
+
+        let reqs = s.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].url.path(), expected_path);
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("x-api-key")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "ak_test"
+        );
+    }
+
+    #[tokio::test]
+    async fn hit_serves_cached_slot_without_network() {
+        let s = MockServer::start().await;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let body = b"cached-bytes".to_vec();
+        let r = aref("x.png");
+
+        Mock::given(method("GET"))
+            .and(path(format!("/api/attachment/{}/x.png", A_UUID)))
+            .respond_with(move |_: &wiremock::Request| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_bytes(b"network-bytes")
+            })
+            .mount(&s)
+            .await;
+
+        let _tmp = TempDir::new().unwrap();
+        let cache_root = _tmp.path().to_path_buf();
+        let slot = cache_root.join(A_UUID).join("x.png");
+        tokio::fs::create_dir_all(slot.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&slot, &body).await.unwrap();
+
+        let served = fetch_or_cached(
+            Some((s.uri(), "ak".into())),
+            &cache_root,
+            &r,
+            DEFAULT_MAX_BYTES,
+        )
+        .await;
+        match served {
+            Served::Bytes {
+                data,
+                from_cache,
+            } => {
+                assert_eq!(data, body);
+                assert!(from_cache);
+            }
+            other => panic!("expected Bytes, got {:?}", other),
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stale_while_error_serves_cached_on_server_error() {
+        let s = MockServer::start().await;
+        let body = b"stale-bytes".to_vec();
+        let r = aref("x.png");
+        Mock::given(method("GET"))
+            .and(path(format!("/api/attachment/{}/x.png", A_UUID)))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&s)
+            .await;
+
+        let _tmp = TempDir::new().unwrap();
+        let cache_root = _tmp.path().to_path_buf();
+        let slot = cache_root.join(A_UUID).join("x.png");
+        tokio::fs::create_dir_all(slot.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&slot, &body).await.unwrap();
+
+        let served = fetch_or_cached(
+            Some((s.uri(), "ak".into())),
+            &cache_root,
+            &r,
+            DEFAULT_MAX_BYTES,
+        )
+        .await;
+        match served {
+            Served::Bytes {
+                data,
+                from_cache,
+            } => {
+                assert_eq!(data, body);
+                assert!(from_cache);
+            }
+            other => panic!("expected Bytes, got {:?}", other),
+        }
+        assert_eq!(tokio::fs::read(&slot).await.unwrap(), body);
+        assert!(!slot.with_extension("part").exists());
+    }
+
+    #[tokio::test]
+    async fn non_2xx_returns_not_found_and_leaves_cache_clean() {
+        let statuses = [401u16, 403, 404, 500];
+        for status in statuses {
+            let s = MockServer::start().await;
+            let r = aref("x.png");
+            Mock::given(method("GET"))
+                .and(path(format!("/api/attachment/{}/x.png", A_UUID)))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&s)
+                .await;
+
+            let _tmp = TempDir::new().unwrap();
+            let cache_root = _tmp.path().to_path_buf();
+            let served = fetch_or_cached(
+                Some((s.uri(), "ak".into())),
+                &cache_root,
+                &r,
+                DEFAULT_MAX_BYTES,
+            )
+            .await;
+            assert!(
+                matches!(served, Served::NotFound),
+                "status {} should produce NotFound",
+                status
+            );
+
+            let slot = cache_root.join(A_UUID).join("x.png");
+            assert!(!slot.exists(), "status {} wrote a slot", status);
+            assert!(
+                !slot.with_extension("part").exists(),
+                "status {} left a .part",
+                status
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn not_connected_returns_not_found_without_network() {
+        let _tmp = TempDir::new().unwrap();
+        let cache_root = _tmp.path().to_path_buf();
+        let r = aref("x.png");
+        let served = fetch_or_cached(None, &cache_root, &r, DEFAULT_MAX_BYTES).await;
+        assert!(matches!(served, Served::NotFound));
+        let slot = cache_root.join(A_UUID).join("x.png");
+        assert!(!slot.exists());
+    }
+
+    #[tokio::test]
+    async fn over_max_bytes_aborts_fetch_and_cleans_up() {
+        let s = MockServer::start().await;
+        let body = b"01234567890123456789".to_vec(); // 20 bytes
+        let r = aref("big.png");
+        Mock::given(method("GET"))
+            .and(path(format!("/api/attachment/{}/big.png", A_UUID)))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&s)
+            .await;
+
+        let _tmp = TempDir::new().unwrap();
+        let cache_root = _tmp.path().to_path_buf();
+        let served = fetch_or_cached(
+            Some((s.uri(), "ak".into())),
+            &cache_root,
+            &r,
+            8,
+        )
+        .await;
+        assert!(matches!(served, Served::NotFound));
+
+        let slot = cache_root.join(A_UUID).join("big.png");
+        assert!(!slot.exists());
+        assert!(!slot.with_extension("part").exists());
+    }
+
+    #[tokio::test]
+    async fn prune_drops_oldest_files_until_under_cap() {
+        use std::fs::FileTimes;
+        use std::time::{Duration, SystemTime};
+
+        let _tmp = TempDir::new().unwrap();
+        let cache_root = _tmp.path().to_path_buf();
+        let f1 = cache_root.join("oldest.bin");
+        let f2 = cache_root.join("middle.bin");
+        let f3 = cache_root.join("newest.bin");
+
+        tokio::fs::write(&f1, &[0u8; 200]).await.unwrap();
+        tokio::fs::write(&f2, &[0u8; 200]).await.unwrap();
+        tokio::fs::write(&f3, &[0u8; 200]).await.unwrap();
+
+        let now = SystemTime::now();
+        let t1 = now - Duration::from_secs(300);
+        let t2 = now - Duration::from_secs(200);
+        let t3 = now - Duration::from_secs(100);
+
+        for (p, t) in [(&f1, t1), (&f2, t2), (&f3, t3)] {
+            let f = std::fs::File::open(p).unwrap();
+            f.set_times(FileTimes::new().set_modified(t)).unwrap();
+        }
+
+        prune_cache(&cache_root, 400).await;
+        assert!(!f1.exists(), "oldest file should have been pruned");
+        assert!(f2.exists(), "middle file should survive");
+        assert!(f3.exists(), "newest file should survive");
+
+        // empty directory is a no-op
+        let _empty_tmp = TempDir::new().unwrap();
+        let empty = _empty_tmp.path().to_path_buf();
+        prune_cache(&empty, 100).await;
     }
 }

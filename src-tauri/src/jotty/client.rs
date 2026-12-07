@@ -66,6 +66,10 @@ pub(crate) fn is_local(url: &reqwest::Url) -> bool {
 }
 
 impl JottyClient {
+    pub(crate) async fn attachment_request_parts(&self) -> (String, String) {
+        (self.base_url.clone(), self.api_key.clone())
+    }
+
     pub fn new(base_url: &str, api_key: &str) -> AppResult<Self> {
         let url = reqwest::Url::parse(base_url)
             .map_err(|e| AppError::InvalidConfig(format!("bad instance url: {e}")))?;

@@ -2297,6 +2297,7 @@ dependencies = [
  "cpal",
  "gtk",
  "hound",
+ "http",
  "jni 0.21.1",
  "keyring",
  "log",

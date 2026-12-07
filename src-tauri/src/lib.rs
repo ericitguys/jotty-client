@@ -49,7 +49,7 @@ pub fn run() {
         env!("CARGO_PKG_VERSION"),
         cfg!(target_os = "android")
     ));
-    tauri::Builder::default()
+    crate::jotty::assets::register_jottyatt_protocol(tauri::Builder::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
@@ -153,6 +153,27 @@ pub fn run() {
             state.restore_connection(app.handle().clone()); // spawns task: rebuild client from url+keyring, no auto-sync
             diag::trace("setup:restore spawned");
             app.manage(state);
+
+            // CAPTUREPIP #21 P1: attachment cache directory + startup prune.
+            match app.path().app_cache_dir() {
+                Ok(dir) => {
+                    let cache_root = dir.join("attachments");
+                    if let Err(e) = std::fs::create_dir_all(&cache_root) {
+                        log::warn!("setup: failed to create attachment cache dir: {e}");
+                    } else {
+                        let cache_root = cache_root.clone();
+                        tauri::async_runtime::spawn(async move {
+                            crate::jotty::assets::prune_cache(
+                                &cache_root,
+                                250 * 1024 * 1024,
+                            )
+                            .await;
+                        });
+                    }
+                }
+                Err(e) => log::warn!("setup: app_cache_dir failed: {e}"),
+            }
+
             sync::spawn_scheduler(app.handle().clone());
             diag::trace("setup:scheduler spawned; setup complete");
 
