@@ -318,13 +318,15 @@ mod tests {
         assert_eq!(report.pushed, 1);
         let o = order.lock().unwrap();
         // The push cycle OPENS with the clobber-guard's catalog read (a
-        // preflight for the queued note/update), then the write, then the
-        // pull's reconcile read -- the invariant is writes-before-pull:
-        // "push" must appear before the LAST "pull". The L4 audit sweep can
-        // add a trailing catalog read, so we assert ordering, not exact count.
+        // The push cycle OPENS with the clobber-guard's catalog read (a
+        // preflight for the queued note/update), then the write, then the L3
+        // verify-after-write read, and finally the pull's reconcile read. The
+        // invariant is writes-before-pull: "push" must appear before the LAST
+        // "pull". Trailing L4 audit reads may add catalog fetches, so assert
+        // ORDER, not exact count.
         let last_pull_idx = o.iter().rposition(|x| x == &"pull").expect("at least one pull");
         let push_idx = o.iter().position(|x| x == &"push").expect("push occurred");
-        assert!(push_idx < last_pull_idx, "push WRITE must precede the pull reconcile; the guard read rides the push cycle");
+        assert!(push_idx < last_pull_idx, "push WRITE must precede the pull reconcile; the guard and verify reads ride the push cycle");
         // note survived (pushed, then pull LWW saw our newer updatedAt)
         assert!(notes::get(&conn, "n1").unwrap().is_some());
     }
