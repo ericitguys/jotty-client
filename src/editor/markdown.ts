@@ -223,6 +223,28 @@ export const createTurndownService = (): TurndownService => {
     replacement: (content) => `<sup>${content}</sup>`,
   });
 
+  // FIELD BUG 2026-12-11: turndown's stock blank rule emitted '\n\n' for
+  // blank blocks which the block joining then squashed away, so typed spacer
+  // lines (doc A, blank, blank, B) saved as plain "A\n\nB" and every reopen
+  // dropped the blank lines the user typed. Markerize blank PARAGRAPHS as a
+  // zero-width-space-only line: ZWSP is not \s, so the remark load builds it
+  // back as a (visually empty) paragraph, the server's trailing-newline trim
+  // can't remove it, and a ZWSP paragraph renders as an empty line in this
+  // editor and in the upstream web UI (the ZWSP-in-content family is
+  // pre-proven: migrated notes already carry ZWSPs). Non-paragraph blank
+  // nodes (headings/cells/etc.) keep the stock handling.
+  // NOTE: @types/turndown mistypes blankRule as a bare ReplacementFunction —
+  // the runtime shape (turndown.cjs.js Rules options) is {replacement}.
+  const blankSpacer = '\u200b\n\n';
+  /* eslint-disable @typescript-eslint/no-explicit-any */
+  const blankRuleRuntime = (service.rules as any).blankRule as {
+    replacement: (content: string, node: any, ...rest: any[]) => string;
+  };
+  const stockBlank = blankRuleRuntime.replacement;
+  blankRuleRuntime.replacement = (content, node, ...rest) =>
+    node.nodeName === 'P' ? blankSpacer : stockBlank(content, node, ...rest);
+  /* eslint-enable @typescript-eslint/no-explicit-any */
+
   return service;
 };
 
@@ -452,6 +474,29 @@ const tiptapShapedTaskLists = () => (tree: HastNode): void => {
   walk(tree);
 };
 
+/**
+ * Load-side counterpart of the save-side blank marker (FIELD BUG 2026-12-11):
+ * a markdown line that is ONLY zero-width spaces (+ ASCII whitespace/softbreak
+ * text nodes) is a save-side SPACER marker — hand the editor a TRUE empty
+ * paragraph (`<p></p>`, children dropped) so the doc matches what the user
+ * originally typed (no invisible char rides along in selects/copies). True
+ * empty paragraphs re-markerize symmetrically on the next save. Inline ZWSP
+ * (mixed into a paragraph with real text) is left untouched.
+ */
+const blankSpacerParagraphs = () => (tree: HastNode): void => {
+  const walk = (node: HastNode): void => {
+    for (const child of node.children ?? []) walk(child);
+    if (!isElement(node, 'p') || (node.children ?? []).length === 0) return;
+    const text = (node.children ?? [])
+      .map((child) => (child.type === 'text' ? String(child.value ?? '') : ''))
+      .join('');
+    if (text.length > 0 && text.includes('\u200b') && /^[\u200b\s]*$/.test(text)) {
+      node.children = [];
+    }
+  };
+  walk(tree);
+};
+
 const markdownProcessor = unified()
   .use(remarkParse)
   .use(remarkGfm)
@@ -459,6 +504,7 @@ const markdownProcessor = unified()
   .use(rehypeRaw)
   .use(tiptapShapedTaskLists)
   .use(p3RichBlocks)
+  .use(blankSpacerParagraphs)
   .use(rehypeStringify);
 
 export const convertMarkdownToHtml = (markdown: string): string => {

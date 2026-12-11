@@ -364,3 +364,61 @@ describe('isLegacyHtmlDoc (FIELD BUG 2026-10-18 #2: span-first markdown misread 
     expect(isLegacyHtmlDoc('   ')).toBe(false);
   });
 });
+
+// FIELD BUG 2026-12-11: the user types "spacer" empty paragraphs around a save
+// (A, blank, blank, B in the doc) — turndown's blank rule emitted NOTHING for
+// them, so the saved markdown carried no blank structure at all and every
+// reopen collapsed the spacers away. Fix: the blank rule markerizes empty
+// paragraphs as a zero-width-space-only line (ZWSP is NOT \s, so it survives
+// both the remark load and the server's trailing-newline trim; a ZWSP
+// paragraph renders as an empty line in the editor AND in the upstream web
+// editor — the family is pre-proven: migrated notes already carry ZWSPs).
+describe('empty-paragraph preservation (field bug: spacer lines died on save + reopen)', () => {
+  const ZWSP = '\u200b';
+
+  const docShape = (ed: Editor) =>
+    JSON.stringify((ed.getJSON().content ?? []).map((n: any) =>
+      n.type === 'paragraph' ? (n.content ? 'p' : 'EMPTY') : n.type));
+
+  const markerLines = (md: string) => md.split('\n').filter((l) => l === ZWSP).length;
+
+  it('save marks empty paragraphs as ZWSP-only lines (turndown blank rule)', () => {
+    const md = convertHtmlToMarkdown('<p>A</p><p></p><p></p><p>B</p>');
+    // two spacers between A and B, in order, as their own lines
+    expect(markerLines(md)).toBe(2);
+    expect(convertHtmlToMarkdown('<p>A</p><p></p><p>B</p>').split('\n').filter((l) => l === ZWSP).length).toBe(1);
+  });
+
+  it('reopen reconstructs the spacer paragraphs and re-saving is shape-stable', () => {
+    const md1 = convertHtmlToMarkdown('<p>A</p><p></p><p></p><p>B</p>');
+    const reopened = editorWith(convertMarkdownToHtml(md1));
+    expect(docShape(reopened)).toBe('["p","EMPTY","EMPTY","p"]');
+    const md2 = convertHtmlToMarkdown(reopened.getHTML());
+    expect(markerLines(md2)).toBe(markerLines(md1));
+    const again = editorWith(convertMarkdownToHtml(md2));
+    expect(docShape(again)).toBe('["p","EMPTY","EMPTY","p"]');
+  });
+
+  it('one empty paragraph round-trips as one spacer', () => {
+    const md = convertHtmlToMarkdown('<p>A</p><p></p><p>B</p>');
+    const reopened = editorWith(convertMarkdownToHtml(md));
+    expect(docShape(reopened)).toBe('["p","EMPTY","p"]');
+  });
+
+  it('leading and trailing spacers survive (ZWSP is newline-trim-proof)', () => {
+    const md = convertHtmlToMarkdown('<p></p><p></p><p>Top</p>');
+    expect(markerLines(md)).toBe(2);
+    const reopened = editorWith(convertMarkdownToHtml(md));
+    expect(docShape(reopened)).toBe('["EMPTY","EMPTY","p"]');
+
+    const mdEnd = convertHtmlToMarkdown('<p>End</p><p></p><p></p>');
+    expect(mdEnd).toContain(ZWSP); // save-side markers are non-whitespace → survive the newline trim
+    // load side hands back TRUE empty paragraphs (spacer strip), not ZWSP text
+    expect((convertMarkdownToHtml(mdEnd).match(/<p><\/p>/g) ?? []).length).toBe(2);
+  });
+
+  it('plain single-break markdown gains NO markers (existing notes stay byte-stable)', () => {
+    expect(convertHtmlToMarkdown('<p>A</p><p>B</p>')).not.toContain(ZWSP);
+    expect(convertMarkdownToHtml('A\n\nB')).not.toContain(ZWSP);
+  });
+});
