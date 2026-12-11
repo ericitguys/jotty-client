@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "jotty-client"
-version = "0.38.3"
+version = "0.38.4"
 dependencies = [
  "android-keyring",
  "base64 0.22.1",
