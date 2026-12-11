@@ -137,9 +137,21 @@ pub fn upsert_from_server(conn: &Connection, n: &ServerNote) -> AppResult<bool> 
 /// every write, so a trailing-only difference is the SAME note (converged).
 /// ZWSP spacer markers (U+200B) are CONTENT — the predicate matches ASCII
 /// whitespace only, so markers never get normalized away.
-fn content_equal_for_pull(local: &str, server: &str) -> bool {
+pub(crate) fn content_equal_for_pull(local: &str, server: &str) -> bool {
     let end = |c: char| matches!(c, '\n' | '\r' | ' ' | '\t');
     local.trim_end_matches(end) == server.trim_end_matches(end)
+}
+
+/// Adopt the server's verbatim copy (clobber-guard yield): content + title +
+/// category + the server's stamp, dirty cleared, search index refreshed. Same
+/// write shape as upsert_from_server's apply branch.
+pub fn adopt_server(conn: &Connection, n: &ServerNote) -> AppResult<()> {
+    let content = n.content.clone().unwrap_or_default();
+    conn.execute(
+        "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=0 WHERE id=?1",
+        rusqlite::params![n.id, n.title, content, n.category, n.updated_at],
+    )?;
+    fts_refresh(conn, &n.id)
 }
 
 /// Entropy title for capture-zone notes (spec 2026-10-06 section 3): `cap_<epochms>_<rand4>`.

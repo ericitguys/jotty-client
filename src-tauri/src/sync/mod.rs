@@ -268,7 +268,11 @@ mod tests {
         let report = run(&mut conn, &client).await.unwrap();
         assert_eq!(report.pushed, 1);
         let o = order.lock().unwrap();
-        assert_eq!(o.as_slice(), &["push", "pull"], "push must precede pull");
+        // The push cycle OPENS with the clobber-guard's catalog read (a
+        // preflight for the queued note/update), then the write, then the
+        // pull's reconcile read — the invariant is writes-before-pull:
+        // "push" must appear before the LAST "pull".
+        assert_eq!(o.as_slice(), &["pull", "push", "pull"], "push WRITE must precede the pull reconcile; the guard read rides the push cycle");
         // note survived (pushed, then pull LWW saw our newer updatedAt)
         assert!(notes::get(&conn, "n1").unwrap().is_some());
     }

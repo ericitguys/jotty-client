@@ -1,9 +1,9 @@
 use crate::db::{checklists, items, notes, outbox};
 use crate::error::{AppError, AppResult};
 use crate::jotty::client::JottyClient;
-use crate::jotty::models::ServerItem;
+use crate::jotty::models::{ServerItem, ServerNote};
 use crate::sync::resolve::resolve;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 #[derive(Debug, Default, Clone)]
 pub struct PushStats {
@@ -11,8 +11,140 @@ pub struct PushStats {
     pub conflicts: usize,
 }
 
+/// server stamp newer than the local edit's base stamp (RFC3339 instants when
+/// both parse; string fallback only when a side is unparseable — which then
+/// behaves like the old string LWW).
+fn stamp_newer(server_stamp: &str, local_stamp: &Option<String>) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(server_stamp),
+        local_stamp
+            .as_deref()
+            .and_then(|l| chrono::DateTime::parse_from_rfc3339(l).ok()),
+    ) {
+        (Ok(s), Some(l)) => s > l,
+        // no local stamp at all: the server's copy governs
+        (Ok(_), None) => true,
+        _ => server_stamp > local_stamp.as_deref().unwrap_or(""),
+    }
+}
+
+/// Clobber guard (2026-12-11): judge a pending note/update op against the
+/// CURRENT server copy before replaying it. A queued op carries the edit-time
+/// payload; if the server moved after that edit's base (e.g. the phone updated
+/// the note while this device was offline), the blind PUT used to overwrite the
+/// newer server copy. Decisions:
+/// 1. A later pending update op for the same note exists -> this op is an
+///    INTERMEDIATE state of an op chain that converges on its last op: consume
+///    without sending (the intermediate content only widens the clobber window).
+/// 2. Catalog unreachable/failed -> plain replay (never make sync worse).
+/// 3. Server note missing -> plain replay (GET error rules own it; PUT's own
+///    404/conflict handling follows).
+/// 4. Server content trailing-equal to the payload -> idempotent: consume and
+///    adopt the server's verbatim bytes (restamps; no write, no churn).
+/// 5. Server stamp newer than the local BASE stamp (the row's updated_at —
+///    update_local never touches it, so it stays in the server-clock domain:
+///    skew-free) -> yield: consume and adopt the server's verbatim copy.
+/// 6. Otherwise -> replay the op (the local edit's base is current).
+async fn preflight_note_update(
+    conn: &Connection,
+    client: &JottyClient,
+    guard: &mut Option<NoteGuardState>,
+    this_seq: i64,
+    entity_id: &str,
+    payload: &serde_json::Value,
+) -> AppResult<NotePreflight> {
+    // (2) catalog snapshot — lazy, once per cycle; failure degrades the whole
+    // cycle to plain replay (never make sync worse)
+    let state = match guard {
+        Some(s) => s,
+        None => {
+            let s = match client.get_notes().await {
+                Ok(notes_list) => NoteGuardState {
+                    server: notes_list.into_iter().map(|n| (n.id.clone(), n)).collect(),
+                    stamps: std::collections::HashMap::new(),
+                    catalog_failed: false,
+                },
+                Err(_) => NoteGuardState {
+                    server: std::collections::HashMap::new(),
+                    stamps: std::collections::HashMap::new(),
+                    catalog_failed: true,
+                },
+            };
+            *guard = Some(s);
+            guard.as_mut().expect("guard inserted above")
+        }
+    };
+    if state.catalog_failed {
+        return Ok(NotePreflight::Replay);
+    }
+    // (3) the server note is gone: replay and let the PUT error rules own it
+    let server = match state.server.get(entity_id) {
+        Some(n) => n.clone(),
+        None => return Ok(NotePreflight::Replay),
+    };
+    // (1) an op chain converges on its LAST pending update op for the note:
+    //    intermediates are consumed + adopt the current server copy (their
+    //    transient content only widens the clobber window; the final op
+    //    carries the converged state)
+    let later: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM outbox WHERE state='pending' AND entity='note'
+         AND entity_id=?1 AND op_type='update' AND seq>?2",
+        rusqlite::params![entity_id, this_seq],
+        |r| r.get(0),
+    )?;
+    if later > 0 {
+        return Ok(NotePreflight::YieldAndAdopt);
+    }
+    // (4) the server already carries this edit (trailing-trim equal)
+    let payload_content = payload["content"].as_str().unwrap_or("");
+    if let Some(sc) = &server.content {
+        if notes::content_equal_for_pull(payload_content, sc) {
+            return Ok(NotePreflight::YieldAndAdopt);
+        }
+    }
+    // (5) the server wrote after this edit's base stamp (server-clock domain)
+    let local_stamp: Option<String> = match state.stamps.get(entity_id) {
+        Some(s) => s.clone(),
+        None => {
+            let stamp: Option<String> = conn
+                .query_row("SELECT updated_at FROM notes WHERE id=?1", [entity_id], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .optional()
+                .map(|o| o.flatten())?;
+            state.stamps.insert(entity_id.to_string(), stamp.clone());
+            stamp
+        }
+    };
+    if stamp_newer(&server.updated_at, &local_stamp) {
+        return Ok(NotePreflight::YieldAndAdopt);
+    }
+    // (6) nothing superseded the op
+    Ok(NotePreflight::Replay)
+}
+
+/// Per-cycle guard state for pending note/update ops: a lazily fetched catalog
+/// snapshot plus each note's local base stamp captured at first sight (before
+/// any op touches the row). `catalog_failed` degrades the whole cycle to the
+/// plain replay path — the guard must never make sync worse.
+struct NoteGuardState {
+    server: std::collections::HashMap<String, ServerNote>,
+    stamps: std::collections::HashMap<String, Option<String>>,
+    catalog_failed: bool,
+}
+
+enum NotePreflight {
+    /// Consume the op WITHOUT a server write and adopt the server's copy.
+    YieldAndAdopt,
+    /// Nothing superseded the op: replay it.
+    Replay,
+}
+
 pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppResult<PushStats> {
     let mut stats = PushStats::default();
+    // Stale-op guard state (2026-12-11 clobber report): lazily built on the
+    // first pending note/update op of the cycle.
+    let mut guard: Option<NoteGuardState> = None;
     // checklist_item ops replay as per-checklist groups: each op re-resolves its target
     // against a freshly fetched index (v1 correctness rule), and the group closes with one
     // re-fetch + reconcile + mark_list_synced after the checklist's last queued op.
@@ -87,22 +219,38 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                     }
                     Err(e) => Err(e),
                 }
-                ("note", "update") => match client.update_note(
-                    &op.entity_id,
-                    payload["title"].as_str().unwrap_or(""),
-                    payload["content"].as_str().unwrap_or(""),
-                    payload["category"].as_str().unwrap_or("Uncategorized"),
-                    // move/rename primitive: originalCategory stamped by update_note_inner
-                    // ONLY on category changes — absent on pre-existing 3-key payloads.
-                    payload.get("originalCategory").and_then(serde_json::Value::as_str),
-                ).await {
-                    Ok(updated) => {
-                        let tx = conn.transaction()?;
-                        notes::mark_synced(&tx, &op.entity_id, &updated.updated_at)?;
-                        tx.commit()?;
-                        Ok(())
+                ("note", "update") => {
+                    match preflight_note_update(conn, client, &mut guard, op.seq, &op.entity_id, &payload).await? {
+                        NotePreflight::YieldAndAdopt => {
+                            // Consume + converge: adopt the server's verbatim copy,
+                            // never PUT (clobber report 2026-12-11: a queued stale
+                            // desktop edit overwrote the phone's newer version).
+                            // (the outer Ok branch does the mark_done + pushed count)
+                            let server = guard.as_ref()
+                                .and_then(|g| g.server.get(&op.entity_id))
+                                .cloned()
+                                .ok_or_else(|| AppError::Other("note guard: server copy vanished mid-derivation".into()))?;
+                            notes::adopt_server(conn, &server)?;
+                            Ok(())
+                        }
+                        NotePreflight::Replay => match client.update_note(
+                            &op.entity_id,
+                            payload["title"].as_str().unwrap_or(""),
+                            payload["content"].as_str().unwrap_or(""),
+                            payload["category"].as_str().unwrap_or("Uncategorized"),
+                            // move/rename primitive: originalCategory stamped by update_note_inner
+                            // ONLY on category changes — absent on pre-existing 3-key payloads.
+                            payload.get("originalCategory").and_then(serde_json::Value::as_str),
+                        ).await {
+                            Ok(updated) => {
+                                let tx = conn.transaction()?;
+                                notes::mark_synced(&tx, &op.entity_id, &updated.updated_at)?;
+                                tx.commit()?;
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        },
                     }
-                    Err(e) => Err(e),
                 }
                 ("note", "delete") => client.delete_note(&op.entity_id).await,
                 ("checklist", "create") => match client.create_checklist(
@@ -969,6 +1117,201 @@ mod tests {
         assert_eq!(stale_fts, 0);
     }
 
+    /* ---- stale-op guard fences (2026-12-11 clobber report, message
+       1580980199108120789): the android client updated a note on the server;
+       the desktop replayed a queued stale update OVER it (and kept the row).
+       The guard: a pending note/op chain converges to its LAST op; the op's
+       base stamp comes from the row (server-clock domain — skew-free); the
+       final op yields + adopts when the server moved past that base. ---- */
+
+    #[tokio::test]
+    async fn note_update_stale_op_yields_to_a_newer_server_copy() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{"id":"n1","uuid":"n1","title":"phone-edit","content":"phone edit\n\nnew para","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T11:05:00.000Z","owner":"u"}]
+            })))
+            .mount(&s).await;
+        let put = Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        // seed the row under the mock's server id directly (no temp uuid): the
+        // guard resolves ops against the CATALOG by id
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','T','desktop edit','Home','2026-12-15T10:00:00.000Z','2026-12-15T11:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"desktop edit", "category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await; // the expect(0) fence: no PUT ever fired
+        let _ = &put;
+        // pushed counts a CONSUMED op; the no-write fact is the expect(0) fence
+        assert_eq!(stats.pushed, 1);
+        let after = notes::get(&conn, "n1").unwrap().unwrap();
+        // the server's verbatim copy adopted (spacing + real stamp), row clean
+        assert_eq!(after.content, "phone edit\n\nnew para");
+        assert_eq!(after.updated_at.as_deref(), Some("2026-12-15T11:05:00.000Z"));
+        assert!(!after.dirty);
+        assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn note_update_replays_when_server_is_not_newer() {
+        // server 10:55Z predates the row's 11:00 base -> normal replay wins
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{"id":"n1","uuid":"n1","title":"phone","content":"old server copy","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:55:00.000Z","owner":"u"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({"content": "desktop edit"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "data": {"id":"n1","title":"T","content":"desktop edit","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T11:06:00.000Z","owner":"u"}
+            })))
+            .expect(1)
+            .mount(&s).await;
+        let mut conn = db();
+        // seeded under the mock's server id: the guard resolves ops against the catalog
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','T','desktop edit','Home','2026-12-15T10:00:00.000Z','2026-12-15T11:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"desktop edit", "category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1);
+        let after = notes::get(&conn, "n1").unwrap().unwrap();
+        assert_eq!(after.updated_at.as_deref(), Some("2026-12-15T11:06:00.000Z")); // mark_synced stamps the PUT's server stamp
+        assert!(!after.dirty);
+    }
+
+    #[tokio::test]
+    async fn note_update_idempotent_when_server_already_carries_the_edit() {
+        // trailing-trim-equal content = the server already has this edit:
+        // consume + adopt without a PUT (and no churn on re-runs)
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{"id":"n1","uuid":"n1","title":"T","content":"desktop edit\n","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:30:00.000Z","owner":"u"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        // seeded under the mock's server id: the guard resolves ops against the catalog
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','T','desktop edit','Home','2026-12-15T10:00:00.000Z','2026-12-15T11:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"desktop edit", "category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1); // consumed, not sent
+        let after = notes::get(&conn, "n1").unwrap().unwrap();
+        assert_eq!(after.content, "desktop edit\n"); // verbatim server bytes
+        assert!(!after.dirty);
+    }
+
+    #[tokio::test]
+    async fn note_update_intermediate_ops_are_consumed_not_sent() {
+        // a queued op chain converges to its LAST op: intermediates never hit
+        // the server (their transient content can only widen the clobber
+        // window) — the final op rides the normal guard.
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{"id":"n1","uuid":"n1","title":"T","content":"v2","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:00:00.000Z","owner":"u"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        // seeded under the mock's server id; the base stamp = the server's own
+        // 10:00Z: any server write after it yields
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','T','v2','Home','2026-12-15T10:00:00.000Z','2026-12-15T10:00:00.000Z',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"v1", "category":"Home"})).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"v2", "category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 2); // both consumed, none sent
+        let after = notes::get(&conn, "n1").unwrap().unwrap();
+        assert_eq!(after.content, "v2"); // the final state survived
+        assert!(!after.dirty);
+        assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn note_update_replays_on_a_non_rfc3339_server_stamp() {
+        // fallback fence: an unparseable server stamp falls to the string
+        // compare (the OLD LWW semantics): "1999…" string-sorts below the
+        // local stamp -> server not newer -> replay, never a silent drop
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{"id":"n1","uuid":"n1","title":"T","content":"old","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"1999-not-a-date","owner":"u"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "data": {"id":"n1","title":"T","content":"new","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T11:06:00.000Z","owner":"u"}
+            })))
+            .expect(1)
+            .mount(&s).await;
+        let mut conn = db();
+        // seeded under the mock's server id: the guard resolves ops against the catalog
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','T','new','Home','2026-12-15T10:00:00.000Z','2026-12-15T11:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"new", "category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1);
+    }
+
+    #[tokio::test]
+    async fn note_update_replays_when_the_catalog_fetch_fails() {
+        // never make sync worse: an unreachable/broken catalog endpoint falls
+        // back to the plain replay for the whole cycle (this is also what keeps
+        // every pre-existing note-op fence green without extra GET mocks)
+        let s = MockServer::start().await; // no GET /api/notes mock -> 404
+        Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "data": {"id":"n1","title":"T","content":"c","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T11:06:00.000Z","owner":"u"}
+            })))
+            .expect(1)
+            .mount(&s).await;
+        let mut conn = db();
+        // seeded under the mock's server id: the guard resolves ops against the catalog
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','T','c','Home','2026-12-15T10:00:00.000Z','2026-12-15T11:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"c", "category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1);
+    }
+
     #[tokio::test]
     async fn note_delete_404_becomes_conflict_and_queue_continues() {
         let s = MockServer::start().await;
@@ -1036,7 +1379,8 @@ mod tests {
         assert_eq!(stats.conflicts, 0);
         assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
         let reqs = s.received_requests().await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        let put_req = reqs.iter().find(|r| r.url.path() == "/api/notes/n1").expect("PUT request must exist");
+        let body: serde_json::Value = serde_json::from_slice(put_req.body.as_slice()).unwrap();
         assert_eq!(body["originalCategory"], "HOME", "update arm must pass originalCategory through, body: {body}");
         assert_eq!(body.as_object().unwrap().len(), 4, "body: {body}");
     }
@@ -1061,7 +1405,8 @@ mod tests {
         assert_eq!(stats.pushed, 1);
         assert_eq!(stats.conflicts, 0);
         let reqs = s.received_requests().await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        let put_req = reqs.iter().find(|r| r.url.path() == "/api/notes/n1").expect("PUT request must exist");
+        let body: serde_json::Value = serde_json::from_slice(put_req.body.as_slice()).unwrap();
         assert_eq!(body, serde_json::json!({"title":"T","content":"c","category":"WORK"}), "body: {body}");
         assert_eq!(body.as_object().unwrap().len(), 3);
     }
