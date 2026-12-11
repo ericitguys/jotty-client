@@ -94,7 +94,7 @@ fn remap_note_create(conn: &mut Connection, old_id: &str, created: &ServerNote) 
 async fn preflight_note_update(
     conn: &Connection,
     client: &JottyClient,
-    guard: &mut Option<NoteGuardState>,
+    guard: &mut Option<SyncGuardState>,
     this_seq: i64,
     entity_id: &str,
     payload: &serde_json::Value,
@@ -104,7 +104,7 @@ async fn preflight_note_update(
     let state = match guard {
         Some(s) => s,
         None => {
-            *guard = Some(NoteGuardState {
+            *guard = Some(SyncGuardState {
                 stamps: std::collections::HashMap::new(),
                 catalog_failed: false,
             });
@@ -125,14 +125,14 @@ async fn preflight_note_update(
     // (1a) stamp CAPTURE FIRST-SIGHT — before any adoption/restamp this cycle
     // can move the row (kimi closure-2 HIGH: the FINAL op's compare must use
     // its own edit clock, not a stamp an intermediate's adoption left behind)
-    if !state.stamps.contains_key(entity_id) {
+    if !state.stamps.contains_key(&("note".to_string(), entity_id.to_string())) {
         let stamp: Option<String> = conn
             .query_row("SELECT updated_at FROM notes WHERE id=?1", [entity_id], |r| {
                 r.get::<_, Option<String>>(0)
             })
             .optional()
             .map(|o| o.flatten())?;
-        state.stamps.insert(entity_id.to_string(), stamp);
+        state.stamps.insert(("note".to_string(), entity_id.to_string()), stamp);
     }
     // (1) an op chain converges on its LAST pending update op for the note:
     //    intermediates are CONSUMED WITHOUT A ROW WRITE (their transient
@@ -192,7 +192,7 @@ async fn preflight_note_update(
     // "server newer" answers "did the server write after I made this edit?"
     let local_stamp: Option<String> = state
         .stamps
-        .get(entity_id)
+        .get(&("note".to_string(), entity_id.to_string()))
         .cloned()
         .ok_or_else(|| AppError::Other("note guard: stamp capture missing at first sight".into()))?;
     if stamp_newer(&server.updated_at, &local_stamp) {
@@ -202,15 +202,17 @@ async fn preflight_note_update(
     Ok(NotePreflight::Replay)
 }
 
-/// Per-cycle guard state for pending note/update ops. The server copy is
-/// REFETCHED per preflight call (check-then-act race window: kimi round — the
-/// once-per-cycle snapshot left intra-cycle writes by other clients invisible
-/// until the next run), while the per-note stamp is captured AT FIRST SIGHT
-/// (before any op touches the row — the edit clock must not be re-read after a
-/// PUT restamps the row). `catalog_failed` degrades the whole cycle to the
-/// plain replay path — the guard must never make sync worse.
-struct NoteGuardState {
-    stamps: std::collections::HashMap<String, Option<String>>,
+// Per-cycle guard state for the preflighted note/update ops AND the
+// checklist envelope guards. The server copy is REFETCHED per guard call
+// (check-then-act race window: kimi round — the once-per-cycle snapshot left
+// intra-cycle writes by other clients invisible until the next run), while
+// the per-entity stamp is captured AT FIRST SIGHT (before any op touches the
+// row — the edit clock must not be re-read after a PUT/adopt restamps the
+// row). `catalog_failed` defers the whole cycle's guarded writes — the guard
+// must never make sync worse.
+struct SyncGuardState {
+    // (entity, entity_id) -> Some(row updated_at) | None (row absent/unguardable)
+    stamps: std::collections::HashMap<(String, String), Option<String>>,
     catalog_failed: bool,
 }
 
@@ -228,7 +230,7 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
     let mut stats = PushStats::default();
     // Stale-op guard state (2026-12-11 clobber report): lazily built on the
     // first pending note/update op of the cycle.
-    let mut guard: Option<NoteGuardState> = None;
+    let mut guard: Option<SyncGuardState> = None;
     // checklist_item ops replay as per-checklist groups: each op re-resolves its target
     // against a freshly fetched index (v1 correctness rule), and the group closes with one
     // re-fetch + reconcile + mark_list_synced after the checklist's last queued op.
@@ -286,27 +288,33 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                     // matches the catalog (title+category+content) and ADOPTS the
                     // existing note instead of creating a duplicate. First attempts
                     // never dedupe (two deliberately identical notes stay distinct).
+                    // Unreachable catalog on a retry = DEFER (stage-2 closure round:
+                    // .ok() treated "cannot see" as "not there" and re-POSTed the
+                    // duplicate the rule exists to prevent).
                     if op.attempts >= 1 {
-                        let fingerprint = client.get_notes().await.ok().and_then(|list| {
-                            list.into_iter().find(|n| {
-                                n.title.trim() == payload["title"].as_str().unwrap_or("").trim()
-                                    && n.category.trim()
-                                        == payload["category"].as_str().unwrap_or("Uncategorized").trim()
-                                    && n.content.as_ref().map(|c| {
-                                        notes::content_equal_for_pull(
-                                            payload["content"].as_str().unwrap_or(""),
-                                            c,
-                                        )
-                                    })
-                                    .unwrap_or(false)
-                            })
-                        });
-                        if let Some(existing) = fingerprint {
-                            let temp_id = payload["temp_id"].as_str().unwrap_or(&op.entity_id).to_string();
-                            remap_note_create(conn, &temp_id, &existing)?;
-                            Ok(())
-                        } else {
-                            post_create_note(conn, client, &op, &payload).await
+                        match client.get_notes().await {
+                            Err(_) => Err(AppError::Other("defer cycle: notes catalog unreachable for create retry".into())),
+                            Ok(list) => {
+                                let fingerprint = list.into_iter().find(|n| {
+                                    n.title.trim() == payload["title"].as_str().unwrap_or("").trim()
+                                        && n.category.trim()
+                                            == payload["category"].as_str().unwrap_or("Uncategorized").trim()
+                                        && n.content.as_ref().map(|c| {
+                                            notes::content_equal_for_pull(
+                                                payload["content"].as_str().unwrap_or(""),
+                                                c,
+                                            )
+                                        })
+                                        .unwrap_or(false)
+                                });
+                                if let Some(existing) = fingerprint {
+                                    let temp_id = payload["temp_id"].as_str().unwrap_or(&op.entity_id).to_string();
+                                    remap_note_create(conn, &temp_id, &existing)?;
+                                    Ok(())
+                                } else {
+                                    post_create_note(conn, client, &op, &payload).await
+                                }
+                            }
                         }
                     } else {
                         post_create_note(conn, client, &op, &payload).await
@@ -393,31 +401,43 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                     // live catalog like the note/update guard: full-field
                     // idempotency already-satisfied → consume; server moved
                     // past the edit clock → adopt; else replay.
-                    let row_present = checklists::get_checklist(conn, &op.entity_id)?.is_some();
-                    if !row_present {
-                        // GUARD-ABLE-ONLY (mirrors the note guard's rule 0): a
-                        // queued envelope edit without its local row (legacy ops)
-                        // replays; the PUT's own error rules own it — no catalog
-                        // fetch is spent on an unguardable op.
-                        match client.update_checklist(
-                            &op.entity_id,
-                            payload["title"].as_str().unwrap_or(""),
-                            payload["category"].as_str().unwrap_or("Uncategorized"),
-                        ).await {
-                            Ok(()) => {
-                                let tx = conn.transaction()?;
-                                checklists::mark_list_synced(&tx, &op.entity_id, &chrono::Utc::now().to_rfc3339())?;
-                                tx.commit()?;
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        }
+                    // (closure-4 round, rule-3 verdict VIOLATED → fixed): the
+                    // edit clock is captured AT FIRST SIGHT (a chained op must
+                    // not read the stamp an earlier same-cycle adopt left
+                    // behind) and intermediates of a same-list op chain are
+                    // consumed outbox-SQL-only — the note guard's laws 1/1a
+                    // mirrored for the envelope.
+                    let state = guard
+                        .get_or_insert_with(|| SyncGuardState {
+                            stamps: std::collections::HashMap::new(),
+                            catalog_failed: false,
+                        });
+                    let key = ("checklist".to_string(), op.entity_id.clone());
+                    if !state.stamps.contains_key(&key) {
+                        let stamp: Option<String> = checklists::get_checklist(conn, &op.entity_id)?.and_then(|c| c.updated_at);
+                        state.stamps.insert(key.clone(), stamp);
+                    }
+                    if state.catalog_failed {
+                        Err(AppError::Other("defer cycle: checklist catalog already failed this cycle — deferring".into()))
                     } else {
-                    match client.get_checklists().await {
-                        Err(_) => Err(AppError::Other("defer cycle: checklist catalog unreachable — refusing a blind envelope PUT".into())),
-                        Ok(list) => match list.into_iter().find(|c| c.id == op.entity_id) {
-                            None => {
-                                // server list gone: the PUT's own 404 rules own it
+                        // rule (1) chain convergence: a later pending envelope
+                        // update for the same list consumes THIS op without
+                        // any row write or server write.
+                        let later: i64 = conn.query_row(
+                            "SELECT COUNT(*) FROM outbox WHERE state='pending' AND entity='checklist'
+                             AND entity_id=?1 AND op_type='update' AND seq>?2",
+                            rusqlite::params![op.entity_id, op.seq],
+                            |r| r.get(0),
+                        )?;
+                        if later > 0 {
+                            Ok(())
+                        } else {
+                            let row_present = checklists::get_checklist(conn, &op.entity_id)?.is_some();
+                            if !row_present {
+                                // GUARD-ABLE-ONLY (mirrors the note guard's rule 0): a
+                                // queued envelope edit without its local row (legacy ops)
+                                // replays; the PUT's own error rules own it — no catalog
+                                // fetch is spent on an unguardable op.
                                 match client.update_checklist(
                                     &op.entity_id,
                                     payload["title"].as_str().unwrap_or(""),
@@ -431,37 +451,65 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                                     }
                                     Err(e) => Err(e),
                                 }
-                            }
-                            Some(server) => {
-                                let title = payload["title"].as_str().unwrap_or("");
-                                let category = payload["category"].as_str().unwrap_or("Uncategorized");
-                                if server.title.trim() == title.trim() && server.category.trim() == category.trim() {
-                                    // idempotent: the server already carries this envelope
-                                    checklists::mark_list_synced(conn, &op.entity_id, &server.updated_at)?;
-                                    Ok(())
-                                } else {
-                                    let row_clock: Option<String> = checklists::get_checklist(conn, &op.entity_id)?.and_then(|c| c.updated_at);
-                                    if !notes::local_stamp_not_older(row_clock.as_deref(), &server.updated_at) {
-                                        // the server wrote AFTER this edit: yield + adopt
-                                        checklists::adopt_server(conn, &server)
-                                    } else {
-                                        match client.update_checklist(&op.entity_id, title, category).await {
-                                            Ok(()) => {
-                                                let tx = conn.transaction()?;
-                                                checklists::mark_list_synced(&tx, &op.entity_id, &server.updated_at)?;
-                                                tx.commit()?;
-                                                Ok(())
+                            } else {
+                                match client.get_checklists().await {
+                                    Err(_) => Err(AppError::Other("defer cycle: checklist catalog unreachable — refusing a blind envelope PUT".into())),
+                                    Ok(list) => match list.into_iter().find(|c| c.id == op.entity_id) {
+                                        None => {
+                                            // server list gone: the PUT's own 404 rules own it
+                                            match client.update_checklist(
+                                                &op.entity_id,
+                                                payload["title"].as_str().unwrap_or(""),
+                                                payload["category"].as_str().unwrap_or("Uncategorized"),
+                                            ).await {
+                                                Ok(()) => {
+                                                    let tx = conn.transaction()?;
+                                                    checklists::mark_list_synced(&tx, &op.entity_id, &chrono::Utc::now().to_rfc3339())?;
+                                                    tx.commit()?;
+                                                    Ok(())
+                                                }
+                                                Err(e) => Err(e),
                                             }
-                                            Err(e) => Err(e),
                                         }
-                                    }
+                                        Some(server) => {
+                                            let title = payload["title"].as_str().unwrap_or("");
+                                            let category = payload["category"].as_str().unwrap_or("Uncategorized");
+                                            if server.title.trim() == title.trim() && server.category.trim() == category.trim() {
+                                                // idempotent: the server already carries this envelope
+                                                checklists::mark_list_synced(conn, &op.entity_id, &server.updated_at)?;
+                                                Ok(())
+                                            } else {
+                                                // (closure-4, rule-3 fix): the edit clock is the
+                                                // CAPTURED first-sight stamp, never the row's
+                                                // maybe-restamped one.
+                                                let row_clock: Option<String> = state
+                                                    .stamps
+                                                    .get(&key)
+                                                    .cloned()
+                                                    .flatten();
+                                                if !notes::local_stamp_not_older(row_clock.as_deref(), &server.updated_at) {
+                                                    // the server wrote AFTER this edit: yield + adopt
+                                                    checklists::adopt_server(conn, &server)
+                                                } else {
+                                                    match client.update_checklist(&op.entity_id, title, category).await {
+                                                        Ok(()) => {
+                                                            let tx = conn.transaction()?;
+                                                            checklists::mark_list_synced(&tx, &op.entity_id, &server.updated_at)?;
+                                                            tx.commit()?;
+                                                            Ok(())
+                                                        }
+                                                        Err(e) => Err(e),
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
                                 }
                             }
-                        },
-                    }
+                        }
                     }
                 }
-                ("checklist", "delete") => match client.delete_checklist(&op.entity_id).await {
+                                        ("checklist", "delete") => match client.delete_checklist(&op.entity_id).await {
                     Ok(()) => Ok(()),
                     // L1 idempotent delete (mirror of notes)
                     Err(AppError::Api { status: 404 | 410, .. }) => Ok(()),
@@ -514,6 +562,12 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                         }
                         Err(e) => Err(e),
                     },
+                    // closure-4 (rule-5 verdict PARTIALLY VIOLATED → fixed): a
+                    // RETRIED create whose dedupe can't see the catalog DEFERS
+                    // (keep pending, no attempt tick) — the error used to tick
+                    // the ceiling and eventually re-POST the landed duplicate.
+                    Err(e) if op.attempts >= 1 =>
+                        Err(AppError::Other(format!("defer cycle: checklist item create retry cannot see the catalog ({e})"))),
                     Err(e) => Err(e),
                 }
                 ("checklist_item", "update") => match fetch_list_snapshot(client, &item_list_id).await {
@@ -1364,7 +1418,7 @@ mod tests {
         let s = MockServer::start().await;
         Mock::given(method("GET")).and(path("/api/checklists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "checklists": [{"id":"L1","title":"Server Title","category":"Work","listType":"simple","items":[],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:30:00.000Z"}]
+                "checklists": [{"id":"L1","title":"Server Title","category":"Work","type":"simple","items":[],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:30:00.000Z"}]
             })))
             .mount(&s).await;
         Mock::given(method("PUT")).and(path("/api/checklists/L1"))
@@ -1393,7 +1447,7 @@ mod tests {
         let s = MockServer::start().await;
         Mock::given(method("GET")).and(path("/api/checklists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "checklists": [{"id":"L1","title":"Old","category":"Work","listType":"simple","items":[],"createdAt":"2026-12-15T08:00:00.000Z","updatedAt":"2026-12-15T09:00:00.000Z"}]
+                "checklists": [{"id":"L1","title":"Old","category":"Work","type":"simple","items":[],"createdAt":"2026-12-15T08:00:00.000Z","updatedAt":"2026-12-15T09:00:00.000Z"}]
             })))
             .mount(&s).await;
         Mock::given(method("PUT")).and(path("/api/checklists/L1"))
@@ -1419,7 +1473,7 @@ mod tests {
         let s = MockServer::start().await;
         Mock::given(method("GET")).and(path("/api/checklists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "checklists": [{"id":"L1","title":"Offline Rename","category":"Work","listType":"simple","items":[],"createdAt":"2026-12-15T08:00:00.000Z","updatedAt":"2026-12-15T10:45:00.000Z"}]
+                "checklists": [{"id":"L1","title":"Offline Rename","category":"Work","type":"simple","items":[],"createdAt":"2026-12-15T08:00:00.000Z","updatedAt":"2026-12-15T10:45:00.000Z"}]
             })))
             .mount(&s).await;
         Mock::given(method("PUT")).and(path("/api/checklists/L1"))
@@ -1448,7 +1502,7 @@ mod tests {
         let s = MockServer::start().await;
         Mock::given(method("GET")).and(path("/api/checklists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "checklists": [{"id":"srv-L1","title":"New List","category":"Work","listType":"simple","items":[],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:05:00.000Z"}]
+                "checklists": [{"id":"srv-L1","title":"New List","category":"Work","type":"simple","items":[],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:05:00.000Z"}]
             })))
             .mount(&s).await;
         Mock::given(method("POST")).and(path("/api/checklists"))
@@ -1482,7 +1536,7 @@ mod tests {
         // must be in it, with the card already present at a top-level path.
         Mock::given(method("GET")).and(path("/api/checklists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "checklists": [{"id":"b1","title":"B","category":"Work","listType":"simple","items":[{"itemId":"s1","text":"Buy milk","completed":false,"type":"simple","children":[]}],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:05:00.000Z"}]
+                "checklists": [{"id":"b1","title":"B","category":"Work","type":"simple","items":[{"id":"s1","text":"Buy milk","completed":false,"children":[]}],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:05:00.000Z"}]
             })))
             .mount(&s).await;
         Mock::given(method("POST")).and(path("/api/checklists/b1/items"))
@@ -1520,7 +1574,7 @@ mod tests {
         // (server_item_id NEW-ID ≠ the row's OLD-ID) at the same stored path.
         Mock::given(method("GET")).and(path("/api/checklists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "checklists": [{"id":"b1","title":"B","category":"Work","listType":"simple","items":[{"id":"NEW-ID","text":"Beta","completed":false,"status":null,"children":[]}],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T11:00:00.000Z"}]
+                "checklists": [{"id":"b1","title":"B","category":"Work","type":"simple","items":[{"id":"NEW-ID","text":"Beta","completed":false,"status":null,"children":[]}],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T11:00:00.000Z"}]
             })))
             .mount(&s).await;
         Mock::given(method("PATCH")).and(path("/api/checklists/b1/items/0"))
@@ -1544,6 +1598,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn note_create_retry_defers_when_the_catalog_is_unreachable() {
+        // closure-4 (rule-5): .ok() used to treat "cannot see" as "not there"
+        // and re-POSTed the landed duplicate. The retry must DEFER instead.
+        let s = MockServer::start().await; // no GET /api/notes
+        Mock::given(method("POST")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true,"data":{"id":"dup","title":"T","content":"c","category":"Home","createdAt":"2026-01-02T00:00:00.000Z","updatedAt":"2026-01-02T00:00:00.000Z","owner":"u"}})))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('tmp-n','T','c','Home','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "create", "note", "tmp-n", &serde_json::json!({"temp_id":"tmp-n","title":"T","content":"c","category":"Home"})).unwrap();
+        outbox::record_attempt(&conn, 1, "lost response (seeded retry)").unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 0, "a deferred retry is not consumed");
+        let (state, attempts): (String, i64) = conn
+            .query_row("SELECT state, attempts FROM outbox WHERE seq=1", [], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap();
+        assert_eq!(state, "pending", "the deferred op stays queued");
+        assert_eq!(attempts, 1, "a defer must NOT tick the attempts ceiling");
+    }
+
+    #[tokio::test]
+    async fn item_create_retry_defers_when_the_catalog_is_unreachable() {
+        // closure-4 (rule-5): the retried item create's dedupe needs the
+        // snapshot; unreachable catalog → defer (the error used to tick the
+        // attempts ceiling toward the conflict point — a lost POST then could
+        // re-POST a duplicate before the ceiling tripped).
+        let s = MockServer::start().await; // no GET /api/checklists
+        Mock::given(method("POST")).and(path("/api/checklists/b1/items"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('b1','B','Work','simple','2026-12-15T10:00:00.000+00:00','2026-12-15T10:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO checklist_items (local_id, checklist_id, text, position, dirty) VALUES ('it1','b1','Buy milk',0,1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "create", "checklist_item", "it1", &serde_json::json!({"checklist_id":"b1","item_local_id":"it1","text":"Buy milk"})).unwrap();
+        outbox::record_attempt(&conn, 1, "lost response (seeded retry)").unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 0);
+        let attempts: i64 = conn.query_row("SELECT attempts FROM outbox WHERE seq=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(attempts, 1, "a defer must NOT tick the attempts ceiling");
+    }
+
+    #[tokio::test]
+    async fn checklist_update_chain_final_op_yields_with_its_own_captured_clock() {
+        // closure-4 (rule-3 fix fence): a chained pair of envelope edits whose
+        // inter-op window contains a server write. Without first-sight capture,
+        // the FINAL op reads the stamp the first op's ADOPT left behind and
+        // REPLAYS its stale rename — the exact clobber the guard exists to stop.
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "checklists": [{"id":"L1","title":"Server Title","category":"Work","type":"simple","items":[],"createdAt":"2026-12-15T09:00:00.000Z","updatedAt":"2026-12-15T10:30:00.000Z"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/checklists/L1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('L1','edit-B','Work','simple','2026-12-15T09:00:00.000+00:00','2026-12-15T10:05:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        // first edit 10:00 (an interim rename), queued BEFORE edit-B 10:05
+        outbox::enqueue(&conn, "update", "checklist", "L1", &serde_json::json!({"title":"edit-A","category":"Work"})).unwrap();
+        outbox::enqueue(&conn, "update", "checklist", "L1", &serde_json::json!({"title":"edit-B","category":"Work"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        // op-1 consumed as an intermediate (rule 1), op-2 YIELDED and adopted
+        assert_eq!(stats.pushed, 2, "both ops consume without a server write");
+        assert_eq!(stats.conflicts, 0);
+        let row = crate::db::checklists::get_checklist(&conn, "L1").unwrap().unwrap();
+        assert_eq!(row.title, "Server Title", "the stale rename never reaches the server");
+        assert!(!row.dirty);
+    }
+
+    #[tokio::test]
     async fn checklist_create_remaps_and_update_pushes() {
         let s = MockServer::start().await;
         // the update op (title L2, remapped to srv-l) now passes the envelope
@@ -1551,7 +1699,7 @@ mod tests {
         // movement) but a different title → full-field mismatch → replay PATCH.
         Mock::given(method("GET")).and(path("/api/checklists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "checklists": [{"id":"srv-l","title":"L","category":"Home","listType":"simple","items":[],"createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z"}]
+                "checklists": [{"id":"srv-l","title":"L","category":"Home","type":"simple","items":[],"createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z"}]
             })))
             .mount(&s).await;
         Mock::given(method("POST")).and(path("/api/checklists"))
