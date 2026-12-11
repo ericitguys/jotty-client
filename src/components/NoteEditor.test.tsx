@@ -4,6 +4,25 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const invoke = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...a: unknown[]) => invoke(...a) }));
 
+// in-memory event registry: fences drive the NoteEditor's sync-updated gate
+const events = vi.hoisted(() => ({ listeners: new Map<string, Array<(e: unknown) => void>>() }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (event: string, cb: (e: unknown) => void) => {
+    const arr = events.listeners.get(event) ?? [];
+    arr.push(cb);
+    events.listeners.set(event, arr);
+    return () => {
+      const l = events.listeners.get(event);
+      if (!l) return;
+      const i = l.indexOf(cb);
+      if (i >= 0) l.splice(i, 1);
+    };
+  },
+}));
+const emitSyncUpdated = () => {
+  for (const cb of events.listeners.get('sync-updated') ?? []) cb({ payload: null });
+};
+
 import NoteEditor from './NoteEditor';
 import { useStore } from '../stores/store';
 
@@ -340,5 +359,53 @@ describe('NoteEditor', () => {
     const host = document.querySelector('#note-editor .visual-host') as HTMLElement | null;
     expect(host).not.toBeNull();
     expect(host!.hasAttribute('hidden')).toBe(false);
+  });
+
+  /* ---- editor ping-pong fences (kimi design round 2026-12-11): server
+     truth must not be undone by an idle editor's autosave, and the user must
+     not be yanked while an edit is pending (the push guard resolves stale
+     armed drafts by edit clock instead) ---- */
+
+  it('a sync landing server truth reloads an IDLE open editor (no yank of pending edits)', async () => {
+    // mutable server state: the first get_note serves the OLD row, the
+    // post-sync get_note serves the phone's newer master copy
+    let serverRow = { id: 'n1', title: 'T', content: '<p>hello</p>', category: 'Home', updatedAt: '2026-01-01T00:00:00.000Z', deletedAt: null as string | null, dirty: false };
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_note') return Promise.resolve({ ...serverRow, id: args?.id });
+      if (cmd === 'update_note') return Promise.resolve({});
+      return Promise.resolve(null);
+    });
+    render(<NoteEditor noteId="n1" />);
+    await waitFor(() => expect(screen.getByDisplayValue('T')).toBeInTheDocument());
+    expect(document.querySelector('.tiptap')?.textContent).toContain('hello');
+    // the phone writes master truth; the desktop's sync adopts + emits
+    serverRow = { id: 'n1', title: 'T', content: '<p>master truth</p>', category: 'Home', updatedAt: '2026-12-15T12:00:00.000Z', deletedAt: null, dirty: false };
+    emitSyncUpdated();
+    await waitFor(() => expect(document.querySelector('.tiptap')?.textContent).toContain('master truth'));
+    // IDLE reload must not enqueue an update (no autosave churn) — the loaded
+    // content rides adopt_server server-side, never a client PUT
+    const updates = invoke.mock.calls.filter((c) => c[0] === 'update_note');
+    expect(updates).toEqual([]);
+  });
+
+  it('an armed autosave is NOT yanked by a sync — the draft keeps its base', async () => {
+    let serverRow = { id: 'n1', title: 'T', content: '<p>hello</p>', category: 'Home', updatedAt: '2026-01-01T00:00:00.000Z', deletedAt: null as string | null, dirty: false };
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_note') return Promise.resolve({ ...serverRow, id: args?.id });
+      if (cmd === 'update_note') return Promise.resolve({});
+      return Promise.resolve(null);
+    });
+    render(<NoteEditor noteId="n1" />);
+    await waitFor(() => expect(screen.getByDisplayValue('T')).toBeInTheDocument());
+    // the user types mid-sync: an armed autosave (pending)
+    fireEvent.change(screen.getByDisplayValue('T'), { target: { value: 'T-draft' } });
+    serverRow = { id: 'n1', title: 'T', content: '<p>master truth</p>', category: 'Home', updatedAt: '2026-12-15T12:00:00.000Z', deletedAt: null, dirty: false };
+    emitSyncUpdated();
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    // the draft is NOT yanked (pending gate) — the user's edit stays in place
+    expect(screen.getByDisplayValue('T-draft')).toBeInTheDocument();
+    // and the draft saves with ITS OWN edit clock base — LWW resolves it
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    expect(invoke).toHaveBeenCalledWith('update_note', { id: 'n1', title: 'T-draft', content: 'hello', category: 'Home' });
   });
 });

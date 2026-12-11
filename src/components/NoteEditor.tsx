@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
 import type { Editor, Range } from '@tiptap/core';
 import { NodeSelection } from '@tiptap/pm/state';
+import { listen } from '@tauri-apps/api/event';
 import * as api from '../api/client';
 import { useAutosave } from '../hooks/useAutosave';
 import { useStore } from '../stores/store';
@@ -39,6 +40,12 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
   const refreshAll = useStore((s) => s.refreshAll);
   const [category, setCategory] = useState<string>('Uncategorized');
   const [loadedId, setLoadedId] = useState<string | null>(null);
+  // the server stamp this editor's content was loaded with — the sync-updated
+  // reload gate compares the live row's stamp against it (null = pre-DTO state)
+  const loadedStampRef = useRef<string | null>(null);
+  // the content the sync gate just reloaded from the server (consumed once by
+  // the injections effect — a marker, not state)
+  const reloadContentRef = useRef<string | null>(null);
   const [audioPath, setAudioPath] = useState<string | null>(null);
   const [audioDur, setAudioDur] = useState<number | null>(null);
   // Markdown mode (P2 task 3): isMarkdownMode swaps the visual TipTap surface
@@ -71,11 +78,40 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
       setCategory(note.category);
       setAudioPath(note.audioPath);
       setAudioDur(note.audioDurationSecs);
+      loadedStampRef.current = note.updatedAt;
       autosave.reset({ title: note.title, content: note.content, category: note.category });
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [noteId]);
+
+  // Remote-reload gate (kimi design round 2026-12-11, editor ping-pong HIGH):
+  // when a sync lands server truth, an IDLE editor reloads the row from the DB
+  // — an ARMED autosave is left alone (pending); the push guard resolves its
+  // fate by edit clock (stale bases yield, fresh edits replay). Without this a
+  // stale armed draft re-uploaded the pre-sync content and overwrote master.
+  useEffect(() => {
+    let cancelled = false;
+    const handleSyncUpdated = async () => {
+      if (!loadedId) return;
+      if (autosave.isPending()) return; // never yank an armed/in-flight edit
+      const row: NoteDto | null = await api.getNote(loadedId);
+      if (cancelled || !row) return;
+      if (row.updatedAt && row.updatedAt !== loadedStampRef.current) {
+        loadedStampRef.current = row.updatedAt;
+        reloadContentRef.current = row.content; // the injection effect consumes it
+        autosave.reset({ title: row.title, content: row.content, category: row.category });
+      }
+    };
+    let un: (() => void) | undefined;
+    const unListen = listen('sync-updated', () => { void handleSyncUpdated(); });
+    unListen.then((fn) => { if (cancelled) { fn(); } else { un = fn; } });
+    return () => {
+      cancelled = true;
+      un?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [noteId, loadedId]);
 
   const fmtDuration = (s: number | null): string => {
     if (s == null) return '';
@@ -115,6 +151,20 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
       autosave.setValue({ title: metaRef.current.title, content: convertHtmlToMarkdown(editor.getHTML()), category: metaRef.current.category });
     },
   }, [loadedId]);
+  // Remote-reload content injection (kimi round): the sync gate's reset only
+  // touches react state; a LIVE tiptap instance needs the re-parsed content
+  // pushed in (useEditor ignores option updates after mount). The
+  // reloadContentRef marker scopes this to GENUINE remote reloads — a mount
+  // or a user edit must never re-inject (it would re-normalize the surface
+  // and break the verbatim flush contract).
+  useEffect(() => {
+    if (!editor || !loadedId) return;
+    const raw = reloadContentRef.current;
+    if (!raw) return; // only after a genuine remote reload
+    const html = isLegacyHtmlDoc(raw) ? raw : convertMarkdownToHtml(raw);
+    if (editor.getHTML() !== html) editor.commands.setContent(html, false);
+    reloadContentRef.current = null; // consume once
+  }, [editor, loadedId, autosave.value?.content]);
 
   // Editor-transaction tick (v0.15.4 pattern): re-render NoteEditor on every
   // editor transaction. The code-language picker moved into the toolbar (portal

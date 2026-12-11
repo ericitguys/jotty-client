@@ -28,6 +28,45 @@ fn stamp_newer(server_stamp: &str, local_stamp: &Option<String>) -> bool {
     }
 }
 
+/// POST a pending note/create + remap the local temp id to the server note
+/// (id, stamp, fts, pending-op rewrites). Shared by the first-attempt path and
+/// the retry path (after the fingerprint dedupe finds nothing).
+async fn post_create_note(
+    conn: &mut Connection,
+    client: &JottyClient,
+    op: &outbox::OutboxOp,
+    payload: &serde_json::Value,
+) -> AppResult<()> {
+    match client.create_note(
+        payload["title"].as_str().unwrap_or(""),
+        payload["content"].as_str().unwrap_or(""),
+        payload["category"].as_str().unwrap_or("Uncategorized"),
+    ).await {
+        Ok(created) => {
+            let temp_id = payload["temp_id"].as_str().unwrap_or(&op.entity_id).to_string();
+            remap_note_create(conn, &temp_id, &created)?;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Remap a local temp-id note row to its server identity after a create.
+fn remap_note_create(conn: &mut Connection, old_id: &str, created: &ServerNote) -> AppResult<()> {
+    let new_id = created.id.clone();
+    let tx = conn.transaction()?;
+    tx.execute("UPDATE notes SET id=?2, dirty=0 WHERE id=?1", rusqlite::params![old_id, new_id])?;
+    tx.execute("UPDATE notes SET updated_at=?2 WHERE id=?1", rusqlite::params![new_id, created.updated_at])?;
+    tx.execute("DELETE FROM notes_fts WHERE id=?1", rusqlite::params![old_id])?;
+    tx.execute(
+        "INSERT INTO notes_fts(id, title, content) SELECT id, title, content FROM notes WHERE id=?1",
+        rusqlite::params![new_id],
+    )?;
+    outbox::remap_entity_id(&tx, "note", old_id, &new_id)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Clobber guard (2026-12-11): judge a pending note/update op against the
 /// CURRENT server copy before replaying it. A queued op carries the edit-time
 /// payload; if the server moved after that edit's base (e.g. the phone updated
@@ -53,33 +92,33 @@ async fn preflight_note_update(
     entity_id: &str,
     payload: &serde_json::Value,
 ) -> AppResult<NotePreflight> {
-    // (2) catalog snapshot — lazy, once per cycle; failure degrades the whole
-    // cycle to plain replay (never make sync worse)
+    // (2) the CURRENT server copy — refetched per op (race window shrinking to
+    // the fetch→PUT gap, which only a server-side If-Match could close)
     let state = match guard {
         Some(s) => s,
         None => {
-            let s = match client.get_notes().await {
-                Ok(notes_list) => NoteGuardState {
-                    server: notes_list.into_iter().map(|n| (n.id.clone(), n)).collect(),
-                    stamps: std::collections::HashMap::new(),
-                    catalog_failed: false,
-                },
-                Err(_) => NoteGuardState {
-                    server: std::collections::HashMap::new(),
-                    stamps: std::collections::HashMap::new(),
-                    catalog_failed: true,
-                },
-            };
-            *guard = Some(s);
+            *guard = Some(NoteGuardState {
+                stamps: std::collections::HashMap::new(),
+                catalog_failed: false,
+            });
             guard.as_mut().expect("guard inserted above")
         }
     };
     if state.catalog_failed {
         return Ok(NotePreflight::Replay);
     }
-    // (3) the server note is gone: replay and let the PUT error rules own it
-    let server = match state.server.get(entity_id) {
-        Some(n) => n.clone(),
+    // (3) the CURRENT server copy: a broken/unreachable catalog DEGRADES the
+    // whole cycle to plain replay; a successful fetch WITHOUT this id is a
+    // normal miss -> Replay (the PUT error rules own it)
+    let server = match client.get_notes().await {
+        Err(_) => {
+            state.catalog_failed = true;
+            return Ok(NotePreflight::Replay);
+        }
+        Ok(list) => list.into_iter().find(|n| n.id == entity_id),
+    };
+    let server = match server {
+        Some(n) => n,
         None => return Ok(NotePreflight::Replay),
     };
     // (1) an op chain converges on its LAST pending update op for the note:
@@ -93,16 +132,30 @@ async fn preflight_note_update(
         |r| r.get(0),
     )?;
     if later > 0 {
-        return Ok(NotePreflight::YieldAndAdopt);
+        return Ok(NotePreflight::YieldAndAdopt(server.clone()));
     }
-    // (4) the server already carries this edit (trailing-trim equal)
+    // (4) the server already carries this edit EXACTLY as the PUT would send it
+    // (title + category trimmed-exact, content trailing-normalized): consume +
+    // adopt. Content-ONLY equality is NOT idempotent — kimi round (HIGH): a
+    // content-equal gate silently consumed title-only / category-only edits and
+    // wrote the server's stale fields over the local ones.
+    let payload_title = payload["title"].as_str().unwrap_or("");
+    let payload_category = payload["category"].as_str().unwrap_or("Uncategorized");
     let payload_content = payload["content"].as_str().unwrap_or("");
-    if let Some(sc) = &server.content {
-        if notes::content_equal_for_pull(payload_content, sc) {
-            return Ok(NotePreflight::YieldAndAdopt);
-        }
+    let title_matches = payload_title.trim() == server.title.trim();
+    let category_matches = payload_category.trim() == server.category.trim();
+    let content_matches = server
+        .content
+        .as_ref()
+        .map(|sc| notes::content_equal_for_pull(payload_content, sc))
+        .unwrap_or(false);
+    if title_matches && category_matches && content_matches {
+        return Ok(NotePreflight::YieldAndAdopt(server.clone()));
     }
-    // (5) the server wrote after this edit's base stamp (server-clock domain)
+    // rule (5) comment fix (edit-stamping): the row's stamp is now the EDIT's
+    // wall clock, so "server newer" answers "did the server write after I made
+    // this edit?" — still server-vs-client wall clocks (NTP), but the exact
+    // semantics the clobber report needs.
     let local_stamp: Option<String> = match state.stamps.get(entity_id) {
         Some(s) => s.clone(),
         None => {
@@ -117,25 +170,27 @@ async fn preflight_note_update(
         }
     };
     if stamp_newer(&server.updated_at, &local_stamp) {
-        return Ok(NotePreflight::YieldAndAdopt);
+        return Ok(NotePreflight::YieldAndAdopt(server.clone()));
     }
     // (6) nothing superseded the op
     Ok(NotePreflight::Replay)
 }
 
-/// Per-cycle guard state for pending note/update ops: a lazily fetched catalog
-/// snapshot plus each note's local base stamp captured at first sight (before
-/// any op touches the row). `catalog_failed` degrades the whole cycle to the
+/// Per-cycle guard state for pending note/update ops. The server copy is
+/// REFETCHED per preflight call (check-then-act race window: kimi round — the
+/// once-per-cycle snapshot left intra-cycle writes by other clients invisible
+/// until the next run), while the per-note stamp is captured AT FIRST SIGHT
+/// (before any op touches the row — the edit clock must not be re-read after a
+/// PUT restamps the row). `catalog_failed` degrades the whole cycle to the
 /// plain replay path — the guard must never make sync worse.
 struct NoteGuardState {
-    server: std::collections::HashMap<String, ServerNote>,
     stamps: std::collections::HashMap<String, Option<String>>,
     catalog_failed: bool,
 }
 
 enum NotePreflight {
-    /// Consume the op WITHOUT a server write and adopt the server's copy.
-    YieldAndAdopt,
+    /// Consume the op WITHOUT a server write; carries the server copy to adopt.
+    YieldAndAdopt(ServerNote),
     /// Nothing superseded the op: replay it.
     Replay,
 }
@@ -195,41 +250,46 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                 String::new()
             };
             let result: AppResult<()> = match (op.entity.as_str(), op.op_type.as_str()) {
-                ("note", "create") => match client.create_note(
-                    payload["title"].as_str().unwrap_or(""),
-                    payload["content"].as_str().unwrap_or(""),
-                    payload["category"].as_str().unwrap_or("Uncategorized"),
-                ).await {
-                    Ok(created) => {
-                        let new_id = created.id.clone();
-                        {
-                            let tx = conn.transaction()?;
-                            let old_id = payload["temp_id"].as_str().unwrap_or(&op.entity_id).to_string();
-                            tx.execute("UPDATE notes SET id=?2, dirty=0 WHERE id=?1", rusqlite::params![old_id, new_id])?;
-                            tx.execute("UPDATE notes SET updated_at=?2 WHERE id=?1", rusqlite::params![new_id, created.updated_at])?;
-                            tx.execute("DELETE FROM notes_fts WHERE id=?1", rusqlite::params![old_id])?;
-                            tx.execute(
-                                "INSERT INTO notes_fts(id, title, content) SELECT id, title, content FROM notes WHERE id=?1",
-                                rusqlite::params![new_id],
-                            )?;
-                            outbox::remap_entity_id(&tx, "note", &old_id, &new_id)?;
-                            tx.commit()?;
+                ("note", "create") => {
+                    // Retry idempotency (kimi design round, HIGH): a create whose
+                    // FIRST attempt may have reached the server (response lost to a
+                    // timeout/crash) must not POST twice — a retry fingerprint-
+                    // matches the catalog (title+category+content) and ADOPTS the
+                    // existing note instead of creating a duplicate. First attempts
+                    // never dedupe (two deliberately identical notes stay distinct).
+                    if op.attempts >= 1 {
+                        let fingerprint = client.get_notes().await.ok().and_then(|list| {
+                            list.into_iter().find(|n| {
+                                n.title.trim() == payload["title"].as_str().unwrap_or("").trim()
+                                    && n.category.trim()
+                                        == payload["category"].as_str().unwrap_or("Uncategorized").trim()
+                                    && n.content.as_ref().map(|c| {
+                                        notes::content_equal_for_pull(
+                                            payload["content"].as_str().unwrap_or(""),
+                                            c,
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                            })
+                        });
+                        if let Some(existing) = fingerprint {
+                            let temp_id = payload["temp_id"].as_str().unwrap_or(&op.entity_id).to_string();
+                            remap_note_create(conn, &temp_id, &existing)?;
+                            Ok(())
+                        } else {
+                            post_create_note(conn, client, &op, &payload).await
                         }
-                        Ok(())
+                    } else {
+                        post_create_note(conn, client, &op, &payload).await
                     }
-                    Err(e) => Err(e),
                 }
                 ("note", "update") => {
                     match preflight_note_update(conn, client, &mut guard, op.seq, &op.entity_id, &payload).await? {
-                        NotePreflight::YieldAndAdopt => {
+                        NotePreflight::YieldAndAdopt(server) => {
                             // Consume + converge: adopt the server's verbatim copy,
                             // never PUT (clobber report 2026-12-11: a queued stale
                             // desktop edit overwrote the phone's newer version).
                             // (the outer Ok branch does the mark_done + pushed count)
-                            let server = guard.as_ref()
-                                .and_then(|g| g.server.get(&op.entity_id))
-                                .cloned()
-                                .ok_or_else(|| AppError::Other("note guard: server copy vanished mid-derivation".into()))?;
                             notes::adopt_server(conn, &server)?;
                             Ok(())
                         }
@@ -1027,6 +1087,7 @@ mod tests {
     use super::*;
     use crate::commands::{delete_item_inner, keep_mine_rowless_delete, list_conflicts_inner};
     use crate::db::{checklists, migrations, open};
+    use crate::jotty::models::ServerChecklist;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1310,6 +1371,132 @@ mod tests {
         let stats = push_pending(&mut conn, &client).await.unwrap();
         s.verify().await;
         assert_eq!(stats.pushed, 1);
+    }
+
+    #[tokio::test]
+    async fn note_update_title_only_edit_replays_even_when_content_matches_the_server() {
+        // kimi round (HIGH adjudication): the original rule-4 gate compared
+        // CONTENT ONLY — a title-only (or category-only) edit on an unchanged
+        // body was "idempotent", adopted the server's STALE title and the edit
+        // was lost even though the server never moved. The gate must match
+        // everything the PUT would send.
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{"id":"n1","uuid":"n1","title":"Old","content":"Body","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:00:00.000Z","owner":"u"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "data": {"id":"n1","title":"New","content":"Body","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T12:00:00.000Z","owner":"u"}
+            })))
+            .expect(1)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','New','Body','Home','2026-12-15T10:00:00.000Z','2026-12-15T10:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"New", "content":"Body", "category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1); // the title edit REPLAYS (server never moved)
+        let after = notes::get(&conn, "n1").unwrap().unwrap();
+        assert_eq!(after.title, "New");
+        assert!(!after.dirty);
+    }
+
+    #[tokio::test]
+    async fn note_update_adopt_with_omitted_server_content_keeps_local_body() {
+        // kimi round (MEDIUM): adopt_server must metadata-only merge when the
+        // catalog omits content — the old unwrap_or_default blanked the body
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{"id":"n1","uuid":"n1","title":"renamed","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T12:00:00.000Z","owner":"u"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','T','precious body','Home','2026-12-15T10:00:00.000Z','2026-12-15T10:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"precious body", "category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1); // consumed without a server write
+        let after = notes::get(&conn, "n1").unwrap().unwrap();
+        assert_eq!(after.content, "precious body"); // body preserved
+        assert_eq!(after.title, "renamed"); // metadata adopted
+        assert!(!after.dirty);
+    }
+
+    #[tokio::test]
+    async fn note_create_retry_fingerprint_adopts_the_existing_server_note() {
+        // kimi design round (HIGH): a create whose first attempt REACHED the
+        // server but lost its response must not POST twice — the retry
+        // fingerprint-matches (title+category+content) and remaps to the
+        // existing server note instead of creating a duplicate
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{"id":"srv-1","uuid":"srv-1","title":"Foo","content":"body","category":"Work","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:05:00.000Z","owner":"u"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("POST")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('temp-1','Foo','body','Work','2026-12-15T10:00:00.000Z','2026-12-15T10:00:00.000Z',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "create", "note", "temp-1", &serde_json::json!({"temp_id": "temp-1", "title":"Foo", "content":"body", "category":"Work"})).unwrap();
+        // simulate a replayed-attempt state: attempts >= 1 (attempt 1 lost its response)
+        conn.execute("UPDATE outbox SET attempts=1 WHERE entity_id='temp-1'", []).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1); // consumed via adoption
+        // remapped to the EXISTING server note — no duplicate
+        let after = notes::get(&conn, "srv-1").unwrap().unwrap();
+        assert!(!after.dirty);
+        assert_eq!(after.title, "Foo");
+        assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn checklist_envelope_truth_wins_on_metadata_divergence() {
+        // kimi design round (MEDIUM): a clean local list whose title/category
+        // diverged from the server under the SAME stamp must adopt the
+        // server's envelope (stamp-only gates pinned stale metadata)
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','Stale Envelope','Home','simple','2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z',0)",
+            [],
+        ).unwrap();
+        let note = ServerChecklist {
+            id: "l1".into(),
+            title: "Fresh Envelope".into(),
+            category: "Work".into(),
+            list_type: Some("simple".into()),
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: "2026-01-02T00:00:00.000Z".into(), // SAME stamp
+            items: vec![],
+            statuses: None,
+        };
+        assert!(checklists::upsert_list_from_server(&conn, &note).unwrap());
+        let after = checklists::get_checklist(&conn, "l1").unwrap().unwrap();
+        assert_eq!(after.title, "Fresh Envelope");
+        assert_eq!(after.category, "Work");
     }
 
     #[tokio::test]

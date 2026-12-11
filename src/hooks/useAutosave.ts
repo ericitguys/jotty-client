@@ -54,5 +54,12 @@ export function useAutosave<T>(save: (v: T) => Promise<void>, delayMs = 800) {
     if (latest.current) await saveRef.current(latest.current);
   };
 
-  return { value, setValue: set, reset, flush, saving };
+  // pending = an armed autosave or a save in flight — a remote-reload gate
+  // (kimi design round 2026-12-11): sync events must never yank content out
+  // from under the user's hands; stale armed drafts are dropped by the push
+  // guard (edit-clock vs server stamp) instead. isPending() reads the LIVE
+  // timer ref (a render-time boolean would be stale at event time).
+  const isPending = () => timer.current !== null || saving;
+
+  return { value, setValue: set, reset, flush, saving, isPending };
 }

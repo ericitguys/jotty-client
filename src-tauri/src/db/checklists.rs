@@ -62,9 +62,20 @@ pub fn upsert_list_from_server(conn: &Connection, c: &ServerChecklist) -> AppRes
         if dirty == 1 {
             return Ok(false);
         }
-        if let Some(lu) = local_updated {
-            if lu >= c.updated_at {
-                return Ok(false);
+        // Envelope truth-win (mirror of notes, kimi round 2026-12-11): a CLEAN
+        // row's title/category must match the server's — a stamp-only gate kept
+        // diverged metadata and pushed it back. Same content, same stamp, or a
+        // restored list with a stale stamp otherwise pinned the stale envelope.
+        let (local_title, local_category): (String, String) = conn.query_row(
+            "SELECT title, category FROM checklists WHERE id=?1",
+            [&c.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if local_title == c.title && local_category == c.category {
+            if let Some(lu) = local_updated {
+                if lu >= c.updated_at {
+                    return Ok(false);
+                }
             }
         }
         conn.execute(

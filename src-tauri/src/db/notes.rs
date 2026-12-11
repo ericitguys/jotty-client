@@ -3,7 +3,6 @@ use crate::jotty::models::ServerNote;
 use chrono::Utc;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
-use serde_json::json;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NoteRow {
@@ -142,15 +141,25 @@ pub(crate) fn content_equal_for_pull(local: &str, server: &str) -> bool {
     local.trim_end_matches(end) == server.trim_end_matches(end)
 }
 
-/// Adopt the server's verbatim copy (clobber-guard yield): content + title +
-/// category + the server's stamp, dirty cleared, search index refreshed. Same
-/// write shape as upsert_from_server's apply branch.
+/// Adopt the server's verbatim copy (clobber-guard yield): title + category +
+/// the server's stamp, dirty cleared, search index refreshed. Same write shape
+/// as upsert_from_server's apply branch. An OMITTED content field must never
+/// substitute "" (metadata-only merge, kimi round MEDIUM).
 pub fn adopt_server(conn: &Connection, n: &ServerNote) -> AppResult<()> {
-    let content = n.content.clone().unwrap_or_default();
-    conn.execute(
-        "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=0 WHERE id=?1",
-        rusqlite::params![n.id, n.title, content, n.category, n.updated_at],
-    )?;
+    match &n.content {
+        Some(content) => {
+            conn.execute(
+                "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=0 WHERE id=?1",
+                rusqlite::params![n.id, n.title, content, n.category, n.updated_at],
+            )?;
+        }
+        None => {
+            conn.execute(
+                "UPDATE notes SET title=?2, category=?3, updated_at=?4, dirty=0 WHERE id=?1",
+                rusqlite::params![n.id, n.title, n.category, n.updated_at],
+            )?;
+        }
+    }
     fts_refresh(conn, &n.id)
 }
 
@@ -190,12 +199,18 @@ pub fn insert_local(conn: &Connection, n: &NewNote) -> AppResult<NoteRow> {
 pub fn update_local(conn: &Connection, id: &str, p: &NotePatch) -> AppResult<NoteRow> {
     let existing = get(conn, id)?.ok_or_else(|| crate::error::AppError::Other(format!("note {id} not found")))?;
     conn.execute(
-        "UPDATE notes SET title=?2, content=?3, category=?4, dirty=1 WHERE id=?1",
+        // Stamp the EDIT's wall clock (kimi design round 2026-12-11): the row's
+        // updated_at is what the clobber guard compares against the server's
+        // write time ("did the server move after I made this edit?"). The base
+        // version is lost here — the guard's stamp is now event-time, not the
+        // old base-stamp proxy.
+        "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=1 WHERE id=?1",
         rusqlite::params![
             id,
             p.title.clone().unwrap_or(existing.title),
             p.content.clone().unwrap_or(existing.content),
-            p.category.clone().unwrap_or(existing.category)
+            p.category.clone().unwrap_or(existing.category),
+            now()
         ],
     )?;
     fts_refresh(conn, id)?;
