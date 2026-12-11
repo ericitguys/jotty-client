@@ -7,6 +7,7 @@ pub mod notes;
 pub mod outbox;
 pub mod recurrence;
 pub mod reminders;
+pub mod sync_journal;
 pub mod voice;
 
 use std::path::Path;
@@ -65,6 +66,8 @@ mod tests {
             "lists_fts",
             "voice_recordings",
             "board_statuses",
+            "sync_journal",
+            "sync_divergence",
         ] {
             assert!(names.iter().any(|n| n == expected), "missing {expected}");
         }

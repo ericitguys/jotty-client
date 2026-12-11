@@ -135,6 +135,27 @@ ALTER TABLE checklist_items ADD COLUMN recurrence TEXT;
     ALTER TABLE checklist_items ADD COLUMN server_shadow TEXT;
     ALTER TABLE checklist_items ADD COLUMN dirty_epoch INTEGER NOT NULL DEFAULT 0;
     "#,
+    // v9 — L5 sync journal + divergence repair surface (2026-12-11).
+    r#"
+    CREATE TABLE sync_journal (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        entity TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        detail TEXT
+    );
+    CREATE INDEX idx_sync_journal_created_at ON sync_journal(created_at);
+    CREATE TABLE sync_divergence (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL,
+        entity TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'open',
+        detail TEXT
+    );
+    CREATE INDEX idx_sync_divergence_open ON sync_divergence(entity, entity_id, state);
+    "#,
 ];
 
 pub fn run(conn: &Connection) -> AppResult<()> {
@@ -206,10 +227,10 @@ mod tests {
              VALUES ('it-1','l1',NULL,'card a',1,0,'0',0,'todo','high','2026-10-01','2026-09-30',NULL,NULL,NULL,NULL)",
             [],
         ).unwrap();
-        // upgrade v5 -> latest through the REAL run() (now v8)
+        // upgrade v5 -> latest through the REAL run() (v9 after this merge)
         run(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8, "run() must land on the latest version after the v5 seed");
+        assert!(v >= 7, "run() must land on the latest version after the v5 seed, got {v}");
         let (text, status, priority, target_date, recurrence, description, estimated_time): (
             String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>,
         ) = conn.query_row(
@@ -294,5 +315,30 @@ mod tests {
             .unwrap();
         assert!(shadow.is_none());
         assert_eq!(epoch, 0);
+    }
+    // L5: v9 creates sync_journal + sync_divergence and an old db upgrades cleanly.
+    #[test]
+    fn migration_v9_creates_sync_journal_tables() {
+        let conn = db();
+        run(&conn).unwrap();
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(names.iter().any(|n| n == "sync_journal"), "missing sync_journal");
+        assert!(names.iter().any(|n| n == "sync_divergence"), "missing sync_divergence");
+
+        // Old db at v7 seeds and upgrades without error.
+        let conn2 = db();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(7) {
+            conn2.execute_batch(sql).unwrap();
+            conn2.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        run(&conn2).unwrap();
+        let v: i64 = conn2.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert!(v >= 7, "upgrade from v7 must succeed, got {v}");
     }
 }

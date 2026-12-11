@@ -3,6 +3,7 @@ pub mod push;
 pub mod resolve;
 
 use rusqlite::Connection;
+use crate::db::sync_journal;
 use crate::error::AppResult;
 use crate::jotty::client::JottyClient;
 
@@ -254,6 +255,12 @@ where
     }
 
     if let Ok(report) = &result {
+        // L5: prune ancient sync-journal rows (>30 days); divergences are never
+        // auto-deleted. Fail-soft: a sweep error must not break the sync report.
+        {
+            let conn = state.db.lock().await;
+            let _ = sync_journal::retention_sweep(&conn);
+        }
         use tauri::Emitter;
         let _ = app.emit("sync-updated", serde_json::to_value(report).unwrap_or_default());
     }

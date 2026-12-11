@@ -1,4 +1,4 @@
-use crate::db::{checklists, items, notes, outbox};
+use crate::db::{checklists, items, notes, outbox, sync_journal};
 use crate::error::{AppError, AppResult};
 use crate::jotty::client::{InventoryCompleteness, JottyClient};
 use crate::jotty::models::{KanbanBoard, ServerKanbanItem, ServerChecklist, ServerNote};
@@ -64,6 +64,18 @@ impl From<InventoryCompleteness> for PullCompleteness {
 }
 
 pub async fn pull_all(conn: &mut Connection, client: &JottyClient) -> AppResult<PullStats> {
+    // L5 journal helpers ride the merged L4 loop: adopted/imported/tombstoned
+    // facts land in sync_journal (fail-soft — a journal error never breaks a step).
+    fn log_journal(conn: &Connection, kind: &str, entity: &str, entity_id: &str, detail: &str) {
+        if let Err(e) = sync_journal::journal(conn, kind, entity, entity_id, Some(detail)) {
+            eprintln!("JOURNAL-pull: kind={kind} entity={entity} id={entity_id}: {e}");
+        }
+    }
+    fn log_divergence(conn: &Connection, entity: &str, entity_id: &str, detail: &str) {
+        if let Err(e) = sync_journal::divergence_open(conn, entity, entity_id, detail) {
+            eprintln!("JOURNAL-divergence: entity={entity} id={entity_id}: {e}");
+        }
+    }
     // L4: walk paginated catalogs with a completeness proof. Do NOT abort early
     // on a fetch error — fetch both catalogs, merge what is present, skip the
     // tombstone pass, and return an incomplete pull. Total first-page failures
@@ -80,6 +92,16 @@ pub async fn pull_all(conn: &mut Connection, client: &JottyClient) -> AppResult<
     let mut first_error: Option<String> = None;
 
     // merge present rows from each catalog we managed to read
+    // (L5: a row the server TOUCHED journals adopted + opens a divergence;
+    // a brand-new server row journals imported — both before the tx commit)
+    let existing_note_ids: std::collections::HashSet<String> = conn
+        .prepare("SELECT id FROM notes")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
+    let existing_list_ids: std::collections::HashSet<String> = conn
+        .prepare("SELECT id FROM checklists")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<std::collections::HashSet<_>>>()?;
     {
         let tx = conn.transaction()?;
         if let Some((ref items, ref completeness)) = notes_inv {
@@ -87,6 +109,13 @@ pub async fn pull_all(conn: &mut Connection, client: &JottyClient) -> AppResult<
             for n in items {
                 if notes::upsert_from_server(&tx, n)? {
                     stats.notes_applied += 1;
+                    let existed = existing_note_ids.contains(&n.id);
+                    if existed {
+                        log_journal(&tx, "adopted", "note", &n.id, "server bytes merged into the row");
+                        log_divergence(&tx, "note", &n.id, "server moved; review available");
+                    } else {
+                        log_journal(&tx, "imported", "note", &n.id, "imported server note");
+                    }
                 }
             }
         }
@@ -95,6 +124,13 @@ pub async fn pull_all(conn: &mut Connection, client: &JottyClient) -> AppResult<
             for c in items {
                 if checklists::upsert_list_from_server(&tx, c)? {
                     stats.lists_applied += 1;
+                    let existed = existing_list_ids.contains(&c.id);
+                    if existed {
+                        log_journal(&tx, "adopted", "checklist", &c.id, "server bytes merged into the row");
+                        log_divergence(&tx, "checklist", &c.id, "server moved; review available");
+                    } else {
+                        log_journal(&tx, "imported", "checklist", &c.id, "imported server checklist");
+                    }
                 }
             }
         }
@@ -115,6 +151,7 @@ pub async fn pull_all(conn: &mut Connection, client: &JottyClient) -> AppResult<
                     if !present_notes.contains(n.id.as_str()) && !outbox::has_pending_for(&tx, "note", &n.id)? {
                         notes::tombstone(&tx, &n.id)?;
                         tombstones += 1;
+                        log_journal(&tx, "tombstoned", "note", &n.id, "server absent; tombstoned local clean row");
                     }
                 }
                 let present_lists: std::collections::HashSet<&str> = server_lists.iter().map(|c| c.id.as_str()).collect();
@@ -123,6 +160,7 @@ pub async fn pull_all(conn: &mut Connection, client: &JottyClient) -> AppResult<
                     if !present_lists.contains(c.id.as_str()) && !outbox::has_pending_for(&tx, "checklist", &c.id)? {
                         checklists::tombstone(&tx, &c.id)?;
                         tombstones += 1;
+                        log_journal(&tx, "tombstoned", "checklist", &c.id, "server absent; tombstoned local clean row");
                     }
                 }
                 tx.commit()?;

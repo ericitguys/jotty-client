@@ -8,10 +8,10 @@ use crate::commands::dto::{
     AgendaEntryDto, AiSettingsDto, AppointmentDraftDto, BoardDto, BoardStatusDto, CategoriesDto,
     TriageSettingsDto, TriageSuggestionDto,
     ChecklistDto, ConflictDto, ConnectInfo, ItemDto, ListHit, NoteDto, NoteHit, NoteTranscribeDto,
-    SearchResultsDto, SettingsDto, SyncReportDto, SyncStatusDto, TidyDto, VoiceRecordingDto,
-    VoiceRetryStatsDto,
+    SearchResultsDto, SettingsDto, SyncDivergenceDto, SyncJournalEntryDto, SyncReportDto, SyncStatusDto,
+    TidyDto, VoiceRecordingDto, VoiceRetryStatsDto,
 };
-use crate::db::{board, checklists, items, notes, outbox};
+use crate::db::{board, checklists, items, notes, outbox, sync_journal};
 use crate::error::{AppError, AppResult};
 use crate::jotty::client::JottyClient;
 use crate::state::AppState;
@@ -1084,6 +1084,16 @@ pub(crate) fn list_conflicts_inner(conn: &Connection) -> AppResult<Vec<ConflictD
     Ok(rows)
 }
 
+pub(crate) fn list_sync_divergences_inner(conn: &Connection) -> AppResult<Vec<SyncDivergenceDto>> {
+    let rows = sync_journal::list_divergences(conn)?;
+    Ok(rows.into_iter().map(SyncDivergenceDto::from).collect())
+}
+
+pub(crate) fn recent_sync_journal_inner(conn: &Connection) -> AppResult<Vec<SyncJournalEntryDto>> {
+    let rows = sync_journal::recent_journal(conn, 20)?;
+    Ok(rows.into_iter().map(SyncJournalEntryDto::from).collect())
+}
+
 fn stage_err(keep: &str, stage: &str, e: AppError) -> AppError {
     AppError::Other(format!("resolve_conflict failed — keep={keep} stage={stage} — {e}"))
 }
@@ -1212,6 +1222,16 @@ where
                     _ => Ok(()),
                 };
                 repair.map_err(|e| stage_err(keep, "repair", e))?;
+                let detail = format!("user resolved conflict keep=server for {} {}", op.entity, op.entity_id);
+                if let Err(e) = sync_journal::journal(&conn, "resolved", &op.entity, &op.entity_id, Some(&detail),
+                ) {
+                    eprintln!("JOURNAL-resolve: {e}");
+                }
+                if let Err(e) = sync_journal::resolve_divergences_for_entity(
+                    &conn, &op.entity, &op.entity_id, true,
+                ) {
+                    eprintln!("JOURNAL-resolve: {e}");
+                }
             }
             outbox::mark_done(&conn, seq).map_err(|e| stage_err(keep, "outbox", e))?;
             drop(conn);
@@ -1230,13 +1250,23 @@ where
         }
         "mine" => {
             let conn = state.db.lock().await;
+            let op = outbox::get(&conn, seq).map_err(|e| stage_err(keep, "load", e))?;
             // rowless delete conflicts are terminal (the row was removed at enqueue
             // time and can never re-resolve) — keep-mine dismisses as DONE instead
             // of requeueing into the same conflict loop (v0.21.3).
             if keep_mine_rowless_delete(&conn, seq).map_err(|e| stage_err(keep, "inspect", e))? {
+                let detail = format!("user resolved conflict keep=mine for {} {}", op.entity, op.entity_id);
+                if let Err(e) = sync_journal::journal(&conn, "resolved", &op.entity, &op.entity_id, Some(&detail)) {
+                    eprintln!("JOURNAL-resolve: {e}");
+                }
+                if let Err(e) = sync_journal::resolve_divergences_for_entity(&conn, &op.entity, &op.entity_id, false) {
+                    eprintln!("JOURNAL-resolve: {e}");
+                }
                 return Ok(());
             }
-            let op = outbox::get(&conn, seq).map_err(|e| stage_err(keep, "outbox", e))?;
+            // L2 fresh-payload requeue: the stale conflict payload is superseded by
+            // the row's CURRENT bytes (a keep-mine on an edited row must push WHAT
+            // IS THERE now, not what was queued).
             let fresh = if op.op_type == "delete" {
                 FreshOp {
                     op_type: "delete".into(),
@@ -1248,10 +1278,86 @@ where
             outbox::enqueue(&conn, &fresh.op_type, &op.entity, &op.entity_id, &fresh.payload)
                 .map_err(|e| stage_err(keep, "requeue", e))?;
             outbox::mark_done(&conn, seq).map_err(|e| stage_err(keep, "requeue", e))?;
+            let detail = format!("user resolved conflict keep=mine for {} {}", op.entity, op.entity_id);
+            if let Err(e) = sync_journal::journal(&conn, "resolved", &op.entity, &op.entity_id, Some(&detail)) {
+                eprintln!("JOURNAL-resolve: {e}");
+            }
+            if let Err(e) = sync_journal::resolve_divergences_for_entity(&conn, &op.entity, &op.entity_id, false) {
+                eprintln!("JOURNAL-resolve: {e}");
+            }
             Ok(())
         }
         _ => Err(stage_err(keep, "unknown", AppError::Other(format!("unknown keep '{keep}'")))),
     }
+}
+
+/// L5: resolve a sync-divergence row by id. `keep=true` means server wins,
+/// `keep=false` means mine wins. Tries to reuse the existing conflict-repair
+/// path when an outbox conflict row still exists for the entity; otherwise
+/// applies the same repair (clear local edit + pull for server; requeue or
+/// no-op for mine) directly.
+pub(crate) async fn inner_resolve_sync_divergence<R>(
+    state: &AppState,
+    app: &tauri::AppHandle<R>,
+    id: i64,
+    keep: bool,
+) -> AppResult<()>
+where
+    R: tauri::Runtime + crate::sync::retry_dispatch::DispatchRetry,
+{
+    let conn = state.db.lock().await;
+    let row = sync_journal::resolve_divergence(&conn, id, keep,
+    ).map_err(|e| AppError::Other(format!("resolve_sync_divergence load failed: {e}")))?;
+    let row = row.ok_or_else(|| AppError::Other("divergence not found".into()))?;
+    let entity = row.entity;
+    let entity_id = row.entity_id;
+    // Prefer reusing the existing conflict path if an outbox conflict row exists.
+    let seq: Option<i64> = conn
+        .query_row(
+            "SELECT seq FROM outbox WHERE entity=?1 AND entity_id=?2 AND state='conflict' ORDER BY seq LIMIT 1",
+            [&entity as &dyn rusqlite::ToSql, &entity_id as &dyn rusqlite::ToSql],
+            |r| r.get(0),
+        )
+        .optional()?;
+    drop(conn);
+    if let Some(seq) = seq {
+        return inner_resolve_conflict(state, app, seq, if keep { "server" } else { "mine" }).await;
+    }
+    // No outbox conflict: apply the same semantics directly.
+    if keep {
+        let conn = state.db.lock().await;
+        let repair = match entity.as_str() {
+            "note" => notes::clear_local_edit(&conn, &entity_id),
+            "checklist" => checklists::clear_local_edit(&conn, &entity_id),
+            "checklist_item" => items::clear_local_edit(&conn, &entity_id),
+            _ => Ok(()),
+        };
+        repair.map_err(|e| AppError::Other(format!("resolve_sync_divergence repair failed: {e}")))?;
+        drop(conn);
+        crate::sync::do_sync::<R>(app).await
+            .map_err(|e| AppError::Other(format!("resolve_sync_divergence sync failed: {e}")))?;
+    } else {
+        // mine wins: if there is a pending local edit to push, enqueue a
+        // generic edit op so the next sync re-publishes the local state.
+        let conn = state.db.lock().await;
+        let dirty: Option<i64> = match entity.as_str() {
+            "note" => conn
+                .query_row("SELECT dirty FROM notes WHERE id=?1", [&entity_id], |r| r.get(0))
+                .optional()?,
+            "checklist" => conn
+                .query_row("SELECT dirty FROM checklists WHERE id=?1", [&entity_id], |r| r.get(0))
+                .optional()?,
+            "checklist_item" => conn
+                .query_row("SELECT dirty FROM checklist_items WHERE local_id=?1", [&entity_id], |r| r.get(0))
+                .optional()?,
+            _ => None,
+        };
+        if dirty == Some(1) {
+            outbox::enqueue(&conn, "edit", &entity, &entity_id, &serde_json::json!({}),
+            ).map_err(|e| AppError::Other(format!("resolve_sync_divergence requeue failed: {e}")))?;
+        }
+    }
+    Ok(())
 }
 
 // ---- connection / sync / settings ----
@@ -1351,12 +1457,14 @@ pub(crate) fn sync_status_inner(conn: &Connection, syncing: bool) -> AppResult<S
     // blocks the queue, so order by seq — first failed op is the blocker)
     let last_error: Option<String> = conn
         .query_row(
-            "SELECT last_error FROM outbox WHERE last_error IS NOT NULL AND state IN ('pending','conflict') ORDER BY seq LIMIT 1",
+            "SELECT last_error FROM outbox WHERE state IN ('pending','conflict') AND (last_error IS NOT NULL) ORDER BY seq LIMIT 1",
             [],
             |r| r.get(0),
         )
         .optional()?;
-    Ok(SyncStatusDto { pending, last_sync_at, syncing, last_error, last_pull_error })
+    let divergences = sync_journal::divergence_open_count(&conn, None, None
+    ).map_err(|e| AppError::Other(format!("sync_status divergences: {e}")))?;
+    Ok(SyncStatusDto { pending, last_sync_at, syncing, last_error, last_pull_error, divergences })
 }
 
 pub(crate) fn get_settings_inner(conn: &Connection) -> AppResult<SettingsDto> {
@@ -2094,6 +2202,28 @@ pub async fn resolve_conflict(
     keep: String,
 ) -> Result<(), String> {
     inner_resolve_conflict(&state, &app, seq, &keep).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_sync_divergences(state: tauri::State<'_, AppState>) -> Result<Vec<SyncDivergenceDto>, String> {
+    let conn = state.db.lock().await;
+    list_sync_divergences_inner(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_sync_journal(state: tauri::State<'_, AppState>) -> Result<Vec<SyncJournalEntryDto>, String> {
+    let conn = state.db.lock().await;
+    recent_sync_journal_inner(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn resolve_sync_divergence(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    id: i64,
+    keep: bool,
+) -> Result<(), String> {
+    inner_resolve_sync_divergence(&state, &app, id, keep).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
