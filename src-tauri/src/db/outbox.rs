@@ -50,6 +50,16 @@ pub fn mark_done(conn: &Connection, seq: i64) -> AppResult<()> {
     Ok(())
 }
 
+/// Read a single op by seq (conflict-resolution needs the entity it was about).
+pub fn get(conn: &Connection, seq: i64) -> AppResult<OutboxOp> {
+    Ok(conn.query_row(
+        "SELECT seq, op_type, entity, entity_id, payload, attempts, last_error, state
+         FROM outbox WHERE seq=?1",
+        [seq],
+        row_to_op,
+    )?)
+}
+
 pub fn mark_conflict(conn: &Connection, seq: i64, err: &str) -> AppResult<()> {
     conn.execute(
         "UPDATE outbox SET state='conflict', last_error=?2 WHERE seq=?1",
@@ -63,6 +73,19 @@ pub fn record_attempt(conn: &Connection, seq: i64, err: &str) -> AppResult<()> {
         "UPDATE outbox SET attempts=attempts+1, last_error=?2 WHERE seq=?1",
         rusqlite::params![seq, err],
     )?;
+    // 2026-12-12 audit (leaf-P HIGH, stuck-queue class): a FIFO head that fails
+    // transiently retried FOREVER — every sync burned a request, nothing behind
+    // it ever ran, and the user got no signal. Ceiling: on the 8th failed
+    // attempt the op escalates to 'conflict' so the conflict UI (keep server /
+    // keep mine) owns it and the queue can drain.
+    let attempts: i64 = conn
+        .query_row("SELECT attempts FROM outbox WHERE seq=?1", [seq], |r| r.get(0))?;
+    if attempts >= 8 {
+        conn.execute(
+            "UPDATE outbox SET state='conflict', last_error=?2 WHERE seq=?1",
+            rusqlite::params![seq, format!("{err} (auto-conflicted after 8 attempts)")],
+        )?;
+    }
     Ok(())
 }
 
@@ -71,8 +94,14 @@ pub fn pending_count(conn: &Connection) -> AppResult<i64> {
 }
 
 pub fn has_pending_for(conn: &Connection, entity: &str, id: &str) -> AppResult<bool> {
+    // 2026-12-12 audit (leaf-P): PENDING *and* CONFLICTED ops both mean "this
+    // local row is still owned by an unresolved op". Item reconcile must not
+    // partially overwrite a conflicted card with server truth (it kept local
+    // text but cleared dirty and adopted server status/date), and a conflicted
+    // row must not be tombstoned while its server twin vanished. Only a
+    // consumed op releases the row.
     let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM outbox WHERE state='pending' AND entity=?1 AND entity_id=?2",
+        "SELECT COUNT(*) FROM outbox WHERE state != 'done' AND entity=?1 AND entity_id=?2",
         rusqlite::params![entity, id],
         |r| r.get(0),
     )?;
@@ -137,5 +166,34 @@ mod tests {
         let after = next_batch(&conn, 1).unwrap();
         assert_eq!(after[0].attempts, 1);
         assert_eq!(after[0].last_error.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn record_attempt_ceiling_escalates_to_conflict() {
+        // leaf-P HIGH: the FIFO head that never succeeds must not retry forever
+        let conn = db();
+        enqueue(&conn, "update", "note", "stuck", &json!({})).unwrap();
+        let op = &next_batch(&conn, 1).unwrap()[0];
+        for i in 1..=7 {
+            record_attempt(&conn, op.seq, &format!("fail-{i}")).unwrap();
+            assert_eq!(next_batch(&conn, 1).unwrap()[0].state, "pending");
+        }
+        record_attempt(&conn, op.seq, "fail-8").unwrap();
+        let batch = next_batch(&conn, 1).unwrap();
+        assert!(batch.is_empty(), "conflicted ops leave next_batch");
+        let state: String = conn
+            .query_row("SELECT state FROM outbox WHERE seq=?1", [op.seq], |r| r.get(0))
+            .unwrap();
+        assert_eq!(state, "conflict");
+    }
+
+    #[test]
+    fn has_pending_for_treats_conflicted_as_owned() {
+        // leaf-P: reconcile/tombstone must shield conflicted rows too
+        let conn = db();
+        enqueue(&conn, "update", "checklist_item", "c1", &json!({})).unwrap();
+        let op = &next_batch(&conn, 1).unwrap()[0];
+        mark_conflict(&conn, op.seq, "404").unwrap();
+        assert!(has_pending_for(&conn, "checklist_item", "c1").unwrap());
     }
 }

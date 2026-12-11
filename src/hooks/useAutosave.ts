@@ -30,7 +30,11 @@ export function useAutosave<T>(save: (v: T) => Promise<void>, delayMs = 800) {
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(async () => {
       setSaving(true);
-      try { await saveRef.current(v); } finally { setSaving(false); }
+      // 2026-12-12 audit (leaf-E MEDIUM): the closure used to capture `v` at
+      // arm time; read the LIVE ref instead, so every flush path saves the
+      // most recent value by construction.
+      const toSave = latest.current;
+      try { if (toSave) await saveRef.current(toSave); } finally { setSaving(false); }
     }, delayMs);
   };
 

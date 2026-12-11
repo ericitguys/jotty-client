@@ -1,0 +1,12 @@
+
+ RUN  v2.1.9 /coding/jotty
+
+(node:292170) ExperimentalWarning: localStorage is not available because --localstorage-file was not provided.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/editor/attachmentProxy.test.ts (25 tests) 5ms
+
+ Test Files  1 passed (1)
+      Tests  25 passed (25)
+   Start at  16:02:34
+   Duration  1.39s (transform 59ms, setup 52ms, collect 29ms, tests 5ms, environment 338ms, prepare 109ms)
+

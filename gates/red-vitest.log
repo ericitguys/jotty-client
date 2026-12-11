@@ -1,0 +1,73 @@
+
+ RUN  v2.1.9 /coding/jotty
+
+(node:115560) ExperimentalWarning: localStorage is not available because --localstorage-file was not provided.
+(Use `node --trace-warnings ...` to show where the warning was created)
+stderr | src/hooks/useAutosave.test.ts > useAutosave > flush saves the newest value even when called before React commits it
+Warning: An update to TestComponent inside a test was not wrapped in act(...).
+
+When testing, code that causes React state updates should be wrapped into act(...):
+
+act(() => {
+  /* fire events that update state */
+});
+/* assert on the output */
+
+This ensures that you're testing the behavior the user would see in the browser. Learn more at https://reactjs.org/link/wrap-tests-with-act
+    at TestComponent (/coding/jotty/node_modules/@testing-library/react/dist/pure.js:337:5)
+
+ ❯ src/hooks/useAutosave.test.ts (3 tests | 1 failed) 32ms
+   × useAutosave > flush saves the newest value even when called before React commits it 11ms
+     → expected "spy" to be called with arguments: [ { title: 't', content: 'v2' } ]
+
+Received: 
+
+  1st spy call:
+
+  Array [
+    Object {
+-     "content": "v2",
++     "content": "v1",
+      "title": "t",
+    },
+  ]
+
+
+Number of calls: 1
+
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/hooks/useAutosave.test.ts > useAutosave > flush saves the newest value even when called before React commits it
+AssertionError: expected "spy" to be called with arguments: [ { title: 't', content: 'v2' } ]
+
+Received: 
+
+  1st spy call:
+
+  Array [
+    Object {
+-     "content": "v2",
++     "content": "v1",
+      "title": "t",
+    },
+  ]
+
+
+Number of calls: 1
+
+ ❯ src/hooks/useAutosave.test.ts:50:18
+     48|     await act(async () => { await result.current.flush(); });
+     49|     expect(save).toHaveBeenCalledTimes(1);
+     50|     expect(save).toHaveBeenCalledWith({ title: 't', content: 'v2' });
+       |                  ^
+     51|     // the cancelled debounce (carrying v2) must not double-save
+     52|     act(() => vi.advanceTimersByTime(2000));
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 2 passed (3)
+   Start at  14:00:36
+   Duration  1.98s (transform 77ms, setup 94ms, collect 114ms, tests 32ms, environment 554ms, prepare 139ms)
+

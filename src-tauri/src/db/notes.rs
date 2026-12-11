@@ -63,6 +63,33 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<NoteRow> {
 
 const COLS: &str = "id, title, content, category, created_at, updated_at, deleted_at, dirty, audio_path, audio_duration_secs";
 
+/// RFC3339-safe LWW compare (2026-12-12 audit leaf-P MEDIUM): the metadata
+/// gates compared RAW strings, so `…+00:00` vs `…Z` / precision variants
+/// misordered. Parse both sides as instants; fall back to the raw string
+/// comparison only when a side does not parse. `local=None` = no local wall
+/// knowledge → server metadata applies.
+pub(crate) fn local_stamp_not_older(local: Option<&str>, server: &str) -> bool {
+    let parse = |s: &str| s.parse::<chrono::DateTime<chrono::FixedOffset>>().ok();
+    match (local, parse(server)) {
+        (Some(l), Some(s)) => match parse(l) {
+            Some(li) => li >= s,
+            None => l >= server,
+        },
+        (Some(l), None) => l >= server,
+        (None, _) => false,
+    }
+}
+
+/// keep-server conflict resolution (2026-12-12 audit leaf-P HIGH): the old
+/// path marked the op done but left `dirty=1`, so the pull's dirty-shield
+/// blocked the very server truth the user chose. `dirty=0, updated_at=NULL`
+/// means "no local edit, no local wall knowledge": every LWW gate lets the
+/// server's metadata through and content divergence truth-wins regardless.
+pub fn clear_local_edit(conn: &Connection, id: &str) -> AppResult<()> {
+    conn.execute("UPDATE notes SET dirty=0, updated_at=NULL WHERE id=?1", [id])?;
+    Ok(())
+}
+
 pub fn upsert_from_server(conn: &Connection, n: &ServerNote) -> AppResult<bool> {
     let existing = conn
         .query_row(
@@ -86,13 +113,11 @@ pub fn upsert_from_server(conn: &Connection, n: &ServerNote) -> AppResult<bool> 
                 if content_equal_for_pull(&local_content, &server_content) {
                     // Contents agree — only the stamp LWW decides (no churn):
                     // title/category still merge when the server moved.
-                    if let Some(lu) = local_updated {
-                        if lu >= n.updated_at {
-                            return Ok(false); // LWW: local not older
-                        }
+                    if local_stamp_not_older(local_updated.as_deref(), &n.updated_at) {
+                        return Ok(false); // LWW: local not older
                     }
                     conn.execute(
-                        "UPDATE notes SET title=?2, category=?3, created_at=?4, updated_at=?5, dirty=0 WHERE id=?1",
+                        "UPDATE notes SET title=?2, category=?3, created_at=?4, updated_at=?5, dirty=0, deleted_at=NULL WHERE id=?1",
                         rusqlite::params![n.id, n.title, n.category, n.created_at, n.updated_at],
                     )?;
                 } else {
@@ -103,7 +128,7 @@ pub fn upsert_from_server(conn: &Connection, n: &ServerNote) -> AppResult<bool> 
                     // and can sort behind a client-side stamp, which left the
                     // phone pinned on v1 while the web UI served v2.
                     conn.execute(
-                        "UPDATE notes SET title=?2, content=?3, category=?4, created_at=?5, updated_at=?6, dirty=0 WHERE id=?1",
+                        "UPDATE notes SET title=?2, content=?3, category=?4, created_at=?5, updated_at=?6, dirty=0, deleted_at=NULL WHERE id=?1",
                         rusqlite::params![n.id, n.title, server_content, n.category, n.created_at, n.updated_at],
                     )?;
                 }
@@ -111,13 +136,11 @@ pub fn upsert_from_server(conn: &Connection, n: &ServerNote) -> AppResult<bool> 
             None => {
                 // Metadata-only merge: never substitute "" for an omitted
                 // content field (the old unwrap_or_default blanked content).
-                if let Some(lu) = local_updated {
-                    if lu >= n.updated_at {
-                        return Ok(false); // LWW: local not older
-                    }
+                if local_stamp_not_older(local_updated.as_deref(), &n.updated_at) {
+                    return Ok(false); // LWW: local not older
                 }
                 conn.execute(
-                    "UPDATE notes SET title=?2, category=?3, created_at=?4, updated_at=?5, dirty=0 WHERE id=?1",
+                    "UPDATE notes SET title=?2, category=?3, created_at=?4, updated_at=?5, dirty=0, deleted_at=NULL WHERE id=?1",
                     rusqlite::params![n.id, n.title, n.category, n.created_at, n.updated_at],
                 )?;
             }
@@ -315,6 +338,51 @@ mod tests {
         let after = get(&conn, &local.id).unwrap().unwrap();
         assert_eq!(after.title, "new-title");
         assert!(!after.dirty);
+    }
+
+    #[test]
+    fn resurrected_server_row_clears_a_local_tombstone() {
+        // 2026-12-12 audit (leaf-P MEDIUM): a server recreate/restore of a note
+        // id we tombstoned must resurrect the local row — the UPDATE branches
+        // never touched deleted_at, so the note stayed hidden forever.
+        let conn = db();
+        let local = insert_local(&conn, &NewNote { title: "mine".into(), content: "v1".into(), category: "Home".into() }).unwrap();
+        mark_synced(&conn, &local.id, "2026-01-01T00:00:00.000Z").unwrap();
+        conn.execute("UPDATE notes SET deleted_at='2026-02-01T00:00:00.000Z', dirty=0 WHERE id=?1", [&local.id]).unwrap();
+        let gone = crate::db::notes::list(&conn, false).unwrap();
+        assert!(gone.iter().all(|n| n.id != local.id), "tombstoned rows are hidden first");
+        // the server now presents the row again (restore/import path)
+        let mut theirs = server_note(&local.id, "restored", "2026-03-01T00:00:00.000Z");
+        theirs.content = Some("hello".into());
+        assert!(upsert_from_server(&conn, &theirs).unwrap());
+        let after = get(&conn, &local.id).unwrap().unwrap();
+        assert!(after.deleted_at.is_none(), "a live server row must clear the tombstone");
+        assert_eq!(after.title, "restored");
+    }
+
+    #[test]
+    fn metadata_lww_parses_rfc3339_format_variants() {
+        // 2026-12-12 audit (leaf-P MEDIUM): the raw-string gate read
+        // "…00Z" NEWER than "…00.500+00:00" ('Z' sorts above '.' in ASCII),
+        // hiding a server stamp that is 0.5s NEWER in real time. The instant
+        // compare catches it; identical instants still skip (no churn).
+        let conn = db();
+        let local = insert_local(&conn, &NewNote { title: "mine".into(), content: "same".into(), category: "Home".into() }).unwrap();
+        // (a) newer-instant server stamp in the OTHER format → metadata applies
+        mark_synced(&conn, &local.id, "2026-02-01T00:00:00Z").unwrap();
+        let mut server = server_note(&local.id, "server", "2026-02-01T00:00:00.500+00:00");
+        server.content = Some("same".into());
+        assert!(
+            upsert_from_server(&conn, &server).unwrap(),
+            "an instant-newer server stamp must merge metadata even when the string sort says older"
+        );
+        assert_eq!(get(&conn, &local.id).unwrap().unwrap().title, "server");
+        // (b) the SAME instant in a different format → skip (no churn)
+        mark_synced(&conn, &local.id, "2026-02-01T00:00:00.000Z").unwrap();
+        let mut same_instant = server_note(&local.id, "same-instant", "2026-02-01T00:00:00+00:00");
+        same_instant.content = Some("same".into());
+        assert!(!upsert_from_server(&conn, &same_instant).unwrap());
+        assert_eq!(get(&conn, &local.id).unwrap().unwrap().title, "server", "equal instants must not churn the row");
     }
 
     #[test]

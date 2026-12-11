@@ -117,3 +117,10 @@ export interface FiredReminderDto {
   kanbanFamily?: boolean;
   serverItemId?: string | null;
 }
+/** update_note_checked response (Rust NoteUpdateOutcome, commands/mod.rs):
+ * applied=false means the flush's expected stamp no longer matched the row —
+ * its content was stale and the durable layer dropped it (leaf-E HIGH fix). */
+export interface NoteUpdateOutcome {
+  applied: boolean;
+  row: NoteDto;
+}

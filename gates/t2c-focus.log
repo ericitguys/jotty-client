@@ -1,0 +1,97 @@
+   Compiling jotty-client v0.35.3 (/coding/jotty/src-tauri)
+warning: unused import: `ResponseTemplate`
+    --> src/commands/mod.rs:3676:42
+     |
+3676 |         use wiremock::{Mock, MockServer, ResponseTemplate};
+     |                                          ^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `ResponseTemplate`
+    --> src/commands/mod.rs:3696:42
+     |
+3696 |         use wiremock::{Mock, MockServer, ResponseTemplate};
+     |                                          ^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::path::Path`
+  --> src/db/categories.rs:91:9
+   |
+91 |     use std::path::Path;
+   |         ^^^^^^^^^^^^^^^
+
+warning: unused import: `std::path::Path`
+   --> src/db/checklists.rs:135:9
+    |
+135 |     use std::path::Path;
+    |         ^^^^^^^^^^^^^^^
+
+warning: unused import: `serde_json::json`
+ --> src/db/items.rs:5:5
+  |
+5 | use serde_json::json;
+  |     ^^^^^^^^^^^^^^^^
+
+warning: unused import: `serde_json::json`
+   --> src/db/items.rs:464:9
+    |
+464 |     use serde_json::json;
+    |         ^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::path::Path`
+   --> src/db/items.rs:465:9
+    |
+465 |     use std::path::Path;
+    |         ^^^^^^^^^^^^^^^
+
+warning: unused import: `serde_json::json`
+ --> src/db/notes.rs:6:5
+  |
+6 | use serde_json::json;
+  |     ^^^^^^^^^^^^^^^^
+
+warning: unused import: `std::path::Path`
+   --> src/db/notes.rs:192:9
+    |
+192 |     use std::path::Path;
+    |         ^^^^^^^^^^^^^^^
+
+warning: unused import: `std::path::Path`
+  --> src/db/outbox.rs:94:9
+   |
+94 |     use std::path::Path;
+   |         ^^^^^^^^^^^^^^^
+
+warning: unused import: `std::path::Path`
+   --> src/db/voice.rs:221:9
+    |
+221 |     use std::path::Path;
+    |         ^^^^^^^^^^^^^^^
+
+warning: unused imports: `ServerChecklist` and `ServerNote`
+ --> src/sync/pull.rs:4:59
+  |
+4 | use crate::jotty::models::{KanbanBoard, ServerKanbanItem, ServerChecklist, ServerNote};
+  |                                                           ^^^^^^^^^^^^^^^  ^^^^^^^^^^
+
+warning: unused import: `std::path::Path`
+   --> src/sync/pull.rs:230:9
+    |
+230 |     use std::path::Path;
+    |         ^^^^^^^^^^^^^^^
+
+error[E0308]: mismatched types
+    --> src/jotty/assets.rs:1213:20
+     |
+1213 |             if let Some(m) = SLOT_LOCKS.try_lock() {
+     |                    ^^^^^^^   --------------------- this expression has type `Result<MutexGuard<'_, HashMap<PathBuf, Arc<Mutex<()>>>>, TryLockError>`
+     |                    |
+     |                    expected `Result<MutexGuard<'_, ...>, ...>`, found `Option<_>`
+     |
+     = note: expected enum `Result<tokio::sync::MutexGuard<'_, HashMap<PathBuf, std::sync::Arc<tauri::async_runtime::Mutex<()>>>>, tokio::sync::TryLockError>`
+                found enum `std::option::Option<_>`
+     = note: the full name for the type has been written to '/coding/jotty/src-tauri/target/debug/deps/jotty_client_lib-f75364244a773dc8.long-type-6871880217767690540.txt'
+     = note: consider using `--verbose` to print the full type name to the console
+
+For more information about this error, try `rustc --explain E0308`.
+warning: `jotty-client` (lib test) generated 13 warnings
+error: could not compile `jotty-client` (lib test) due to 1 previous error; 13 warnings emitted

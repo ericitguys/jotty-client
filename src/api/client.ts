@@ -40,6 +40,11 @@ export const createNote = (title: string, category: string) => invoke<T.NoteDto>
 // Atomic capture (capture-foundation P1 T2): entropy-titled !INBOX note, Rust-side.
 export const quickCapture = (text: string) => invoke<T.NoteDto>('quick_capture', { text });
 export const updateNote = (id: string, title: string, content: string, category: string) => invoke<T.NoteDto>('update_note', { id, title, content, category });
+// Editor paths use the stamp-checked variant: the durable layer DROPS a flush
+// whose expected stamp no longer matches (a retranscribe/delete/another client
+// wrote under it) instead of overwriting what landed (leaf-E HIGH fix).
+export const updateNoteChecked = (id: string, title: string, content: string, category: string, expectedUpdatedAt: string | null) =>
+  invoke<T.NoteUpdateOutcome>('update_note_checked', { id, title, content, category, expectedUpdatedAt });
 export const deleteNote = (id: string) => invoke<void>('delete_note', { id });
 // Triage promote (2026-10-07-triage-view-p2 Task 2 command): ONE Rust tx
 // inserts the board card AND moves the note to PROCESSED with a provenance

@@ -1,0 +1,4 @@
+[main 99f4c23] chore(dev): fixture pinned to jotty 1.29.1 for attachment serving (CAPTUREPIP #21 P0)
+ 3 files changed, 103 insertions(+), 1 deletion(-)
+ create mode 100644 dev/README-attachment-fixture.md
+ create mode 100644 dev/seed-attachment-fixture.py

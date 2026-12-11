@@ -69,7 +69,48 @@ pub(crate) fn update_note_inner(
     content: Option<String>,
     category: Option<String>,
 ) -> AppResult<NoteDto> {
+    update_note_checked_inner(conn, id, None, title, content, category)
+        .map(|r| r.row)
+}
+
+/// The outcome of a stamp-checked note update: `applied=false` means the flush
+/// carried a stamp other than the row's — its content is STALE relative to what
+/// already landed (e.g. a voice retranscribe wrote under an armed editor, or
+/// the row was deleted) and the durable layer dropped it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct NoteUpdateOutcome {
+    pub applied: bool,
+    pub row: NoteDto,
+}
+
+// 2026-12-12 audit (leaf-E HIGHs, durable-layer fix): the editor's UNMOUNT
+// flush and timer saves used to write unconditionally — a retranscribe remount
+// could then let the stale surface overwrite the fresh transcription, and
+// deleting an open note resurrected a soft-deleted row via the same flush.
+// Rules: (1) a row that is soft-deleted refuses updates outright; (2) a caller
+// that passes `expected_updated_at` gets its write DROPPED when the row's
+// stamp moved — the newer intent already landed; the caller keeps its row.
+pub(crate) fn update_note_checked_inner(
+    conn: &mut Connection,
+    id: &str,
+    expected_updated_at: Option<&str>,
+    title: Option<String>,
+    content: Option<String>,
+    category: Option<String>,
+) -> AppResult<NoteUpdateOutcome> {
     let tx = conn.transaction()?;
+    let pre = notes::get(&tx, id)?
+        .ok_or_else(|| AppError::Other(format!("note {id} not found")))?;
+    if pre.deleted_at.is_some() {
+        return Err(AppError::Other(format!(
+            "note {id} was deleted — refusing the update"
+        )));
+    }
+    if let Some(expected) = expected_updated_at {
+        if pre.updated_at.as_deref() != Some(expected) {
+            return Ok(NoteUpdateOutcome { applied: false, row: NoteDto::from(pre) });
+        }
+    }
     let patch = notes::NotePatch { title, content, category };
     // originalCategory law (plan): stamp the PRE-patch row category ONLY when the
     // patch actually moves the note — captured BEFORE update_local merges the patch.
@@ -88,7 +129,7 @@ pub(crate) fn update_note_inner(
     }
     outbox::enqueue(&tx, "update", "note", id, &payload)?;
     tx.commit()?;
-    Ok(NoteDto::from(row))
+    Ok(NoteUpdateOutcome { applied: true, row: NoteDto::from(row) })
 }
 
 pub(crate) fn delete_note_inner(conn: &mut Connection, id: &str) -> AppResult<()> {
@@ -1048,6 +1089,21 @@ where
     match keep {
         "server" => {
             let conn = state.db.lock().await;
+            // 2026-12-12 audit (leaf-P HIGH): keep-server used to ONLY mark the
+            // op done — the row stayed dirty=1, so the pull's dirty-shield
+            // blocked the very server truth the user chose. Drop the local
+            // edit's ownership flags first (notes/checklists have an explicit
+            // helper; other entities have no dirty flag to clear). BEST-EFFORT:
+            // a dead/missing op row must not block keep-server, so keep the
+            // old mark_done + do_sync behavior when the op is unresolvable.
+            if let Ok(op) = outbox::get(&conn, seq) {
+                let _ = match op.entity.as_str() {
+                    "note" => crate::db::notes::clear_local_edit(&conn, &op.entity_id),
+                    "checklist" => crate::db::checklists::clear_local_edit(&conn, &op.entity_id),
+                    "checklist_item" => crate::db::items::clear_local_edit(&conn, &op.entity_id),
+                    _ => Ok(()),
+                };
+            }
             outbox::mark_done(&conn, seq).map_err(|e| stage_err(keep, "outbox", e))?;
             drop(conn);
             crate::sync::do_sync::<R>(app).await.map_err(|e| stage_err(keep, "sync", e))?;
@@ -1261,6 +1317,31 @@ pub async fn update_note(
 ) -> Result<NoteDto, String> {
     let mut conn = state.db.lock().await;
     update_note_inner(&mut conn, &id, title, content, category).map_err(|e| e.to_string())
+}
+
+/// Editor-path update with a stamp check: the durable layer drops a stale
+/// flush (the row's stamp moved — a retranscribe/delete/another client wrote
+/// under it) instead of overwriting whatever landed. `applied=false` + the
+/// current row tells the caller its content was dropped.
+#[tauri::command]
+pub async fn update_note_checked(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    title: Option<String>,
+    content: Option<String>,
+    category: Option<String>,
+    expected_updated_at: Option<String>,
+) -> Result<NoteUpdateOutcome, String> {
+    let mut conn = state.db.lock().await;
+    update_note_checked_inner(
+        &mut conn,
+        &id,
+        expected_updated_at.as_deref(),
+        title,
+        content,
+        category,
+    )
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3089,6 +3170,72 @@ mod tests {
         migrations::run(&c).unwrap();
         c
     }
+
+    fn seed_note(conn: &Connection, id: &str, content: &str) -> String {
+        // insert_local mints its own id; the row carries the authoritative stamp
+        let row = crate::db::notes::insert_local(
+            conn,
+            &crate::db::notes::NewNote {
+                title: "T".to_string(),
+                content: content.to_string(),
+                category: "Home".to_string(),
+            },
+        )
+        .unwrap();
+        let _ = id;
+        row.updated_at.unwrap_or_default()
+    }
+
+    // 2026-12-12 audit (leaf-E HIGHs, durable-layer): the stamp check drops a
+    // stale flush and refuses deleted rows instead of overwriting what landed.
+    #[test]
+    fn update_note_checked_drops_a_stale_flush_and_refuses_deleted_rows() {
+        let mut conn = db();
+        let seeded = seed_note(&conn, "", "v1");
+        let note_id: String = conn
+            .query_row("SELECT id FROM notes WHERE updated_at=?1", [seeded.as_str()], |r| r.get(0))
+            .unwrap();
+        // first checked save to learn the row's fresh stamp
+        let first = update_note_checked_inner(&mut conn, &note_id, Some(&seeded), Some("T".into()), Some("v2".into()), None).unwrap();
+        assert!(first.applied);
+        let fresh = first.row.updated_at.clone().unwrap();
+        // a stale flush (its expected stamp is the PRE-save one) is dropped, row intact
+        let stale = update_note_checked_inner(&mut conn, &note_id, Some(&seeded), Some("T".into()), Some("STALE".into()), None).unwrap();
+        assert!(!stale.applied);
+        assert_eq!(stale.row.content, "v2");
+        let reloaded = crate::db::notes::get(&conn, &note_id).unwrap().unwrap();
+        assert_eq!(reloaded.content, "v2", "the drop must not write");
+        // deleted rows refuse outright (no resurrection by an eager flush)
+        let tx = conn.transaction().unwrap();
+        notes::soft_delete_local(&tx, &note_id).unwrap();
+        tx.commit().unwrap();
+        // the refusal itself must not enqueue anything extra
+        let count_pending_updates = |conn: &Connection| -> AppResult<i64> {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE entity='note' AND entity_id=?1 AND op_type='update' AND state='pending'",
+                [&note_id],
+                |r| r.get(0),
+            )?)
+        };
+        let n_before = count_pending_updates(&conn).unwrap();
+        assert!(update_note_checked_inner(&mut conn, &note_id, Some(&fresh), Some("T".into()), Some("after-delete".into()), None).is_err());
+        let n_after = count_pending_updates(&conn).unwrap();
+        assert_eq!(n_after, n_before, "the refused flush must not enqueue");
+    }
+
+    #[test]
+    fn update_note_checked_with_no_expected_stamp_still_writes() {
+        // authoritative callers (voice retranscribe) pass no expected stamp
+        let mut conn = db();
+        seed_note(&conn, "", "v1");
+        let note_id: String = conn
+            .query_row("SELECT id FROM notes WHERE content='v1'", [], |r| r.get(0))
+            .unwrap();
+        let r = update_note_checked_inner(&mut conn, &note_id, None, Some("T".into()), Some("transcribed".into()), None).unwrap();
+        assert!(r.applied);
+        assert_eq!(r.row.content, "transcribed");
+    }
+
 
     // v0.22.3 — the user's exact report: "trying to remove the en hint, hit save,
     // reopen, it's back". The frontend coerces an empty field to null, and the

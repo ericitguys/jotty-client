@@ -68,7 +68,14 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
     // first tag), never bare startsWith('<') — markdown opening with an inline
     // span tag must save verbatim, not be re-turndowned as if it were HTML.
     const content = isLegacyHtmlDoc(v.content) ? convertHtmlToMarkdown(v.content) : v.content;
-    await api.updateNote(loadedId, v.title, content, v.category);
+    // 2026-12-12 audit (leaf-E HIGHs): the save is STAMP-CHECKED at the durable
+    // layer — when the row moved under this editor (voice retranscribe, delete,
+    // another client), the flush is dropped instead of overwriting what landed.
+    const outcome = await api.updateNoteChecked(loadedId, v.title, content, v.category, loadedStampRef.current);
+    if (outcome.applied) {
+      // advance the known stamp so later sync events don't self-reload (leaf-E LOW)
+      loadedStampRef.current = outcome.row.updatedAt ?? loadedStampRef.current;
+    }
     await refreshAll();
   });
 
@@ -96,22 +103,33 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
   // stale armed draft re-uploaded the pre-sync content and overwrote master.
   useEffect(() => {
     let cancelled = false;
+    let inFlight = false; // serialize the gate: two rapid sync events must not run two reloads (leaf-E LOW)
     const handleSyncUpdated = async () => {
       if (!loadedId) return;
-      if (autosave.isPending()) return; // never yank an armed/in-flight edit
-      const row: NoteDto | null = await api.getNote(loadedId);
-      // re-check AFTER the fetch: the user may have armed an edit while the
-      // row was in flight (keystrokes during the sync must never be yanked)
-      if (cancelled || autosave.isPending()) return;
-      if (!row) return;
-      if (row.updatedAt && row.updatedAt !== loadedStampRef.current) {
-        loadedStampRef.current = row.updatedAt;
-        // the injected content must still MATCH what this gate committed — a
-        // keystroke between reset and the injection effect invalidates the
-        // marker (closure-2 HIGH: stale-marker overwrite of a typed char)
-        reloadExpectedRef.current = row.content;
-        reloadContentRef.current = row.content; // the injection effect consumes it
-        autosave.reset({ title: row.title, content: row.content, category: row.category });
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        if (autosave.isPending()) return; // never yank an armed/in-flight edit
+        const row: NoteDto | null = await api.getNote(loadedId);
+        // re-check AFTER the fetch: the user may have armed an edit while the
+        // row was in flight (keystrokes during the sync must never be yanked)
+        if (cancelled || autosave.isPending()) return;
+        if (!row) return;
+        if (row.updatedAt && row.updatedAt !== loadedStampRef.current) {
+          loadedStampRef.current = row.updatedAt;
+          // the injected content must still MATCH what this gate committed — a
+          // keystroke between reset and the injection effect invalidates the
+          // marker (closure-2 HIGH: stale-marker overwrite of a typed char)
+          reloadExpectedRef.current = row.content;
+          reloadContentRef.current = row.content; // the injection effect consumes it
+          // leaf-E MEDIUM: the category input is a separate useState — without
+          // this, the next keystroke's onUpdate re-wrote the STALE category and
+          // silently reverted the server's change
+          setCategory(row.category);
+          autosave.reset({ title: row.title, content: row.content, category: row.category });
+        }
+      } finally {
+        inFlight = false;
       }
     };
     let un: (() => void) | undefined;

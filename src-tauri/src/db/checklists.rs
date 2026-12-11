@@ -71,15 +71,13 @@ pub fn upsert_list_from_server(conn: &Connection, c: &ServerChecklist) -> AppRes
             [&c.id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if local_title == c.title && local_category == c.category {
-            if let Some(lu) = local_updated {
-                if lu >= c.updated_at {
-                    return Ok(false);
-                }
-            }
+        if local_title == c.title && local_category == c.category
+            && crate::db::notes::local_stamp_not_older(local_updated.as_deref(), &c.updated_at)
+        {
+            return Ok(false);
         }
         conn.execute(
-            "UPDATE checklists SET title=?2, category=?3, list_type=?4, created_at=?5, updated_at=?6, dirty=0 WHERE id=?1",
+            "UPDATE checklists SET title=?2, category=?3, list_type=?4, created_at=?5, updated_at=?6, dirty=0, deleted_at=NULL WHERE id=?1",
             // audit 2.2: default to upstream's plain-list type, not undocumented "regular"
             rusqlite::params![c.id, c.title, c.category, c.list_type.clone().unwrap_or_else(|| "simple".into()), c.created_at, c.updated_at],
         )?;
@@ -123,10 +121,25 @@ pub fn soft_delete_list_local(conn: &Connection, id: &str) -> AppResult<()> {
 
 pub fn tombstone(conn: &Connection, id: &str) -> AppResult<()> {
     conn.execute("UPDATE checklists SET deleted_at=?2 WHERE id=?1", rusqlite::params![id, chrono::Utc::now().to_rfc3339()])?;
+    // 2026-12-12 audit (leaf-P MEDIUM, orphan class): the FK's ON DELETE CASCADE
+    // only fires on a real DELETE — a soft-deleted parent left every item row
+    // pointing at it, and a later restore re-imported items against a
+    // half-dead parent. Match the FK intent: tombstone purges the list's items
+    // (a restore re-imports them verbatim through upsert_list_from_server's
+    // reconcile).
+    conn.execute("DELETE FROM checklist_items WHERE checklist_id=?1", [id])?;
     // audit 2.1: purge the lists_fts row so tombstoned checklists stay
     // unsearchable. Purge-only — a delete+re-INSERT refresh would re-index the
     // still-present checklists row and keep it searchable.
     conn.execute("DELETE FROM lists_fts WHERE id=?1", [id])?;
+    Ok(())
+}
+
+pub fn clear_local_edit(conn: &Connection, id: &str) -> AppResult<()> {
+    // keep-server conflict resolution (mirror of notes::clear_local_edit):
+    // drop the local edit's ownership flags so the next pull can apply the
+    // server's envelope truth.
+    conn.execute("UPDATE checklists SET dirty=0, updated_at=NULL WHERE id=?1", [id])?;
     Ok(())
 }
 
@@ -187,6 +200,32 @@ mod tests {
             fts_hits(&conn).is_empty(),
             "tombstoned checklist must not remain searchable (audit 2.1: lists_fts row must be purged)"
         );
+        // 2026-12-12 audit (leaf-P MEDIUM, orphan class): the soft delete must
+        // match the FK's CASCADE intent — the list's ITEM rows go with it (a
+        // later restore re-imports them verbatim through the reconcile).
+        let orphans: i64 = conn
+            .query_row("SELECT COUNT(*) FROM checklist_items WHERE checklist_id='srv-l1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(orphans, 0, "tombstoning a checklist must purge its item rows");
+    }
+
+    #[test]
+    fn server_restore_resurrects_a_tombstoned_list() {
+        // leaf-P MEDIUM (resurrection): a live server row must clear the local
+        // tombstone, or a restored list stays hidden forever.
+        let conn = db();
+        let seeded = upsert_list_from_server(
+            &conn,
+            &server_checklist("srv-r1", "Vega Ledger", "2026-01-01T00:00:00.000Z", vec![ServerItem::simple("x")]),
+        )
+        .unwrap();
+        assert!(seeded);
+        tombstone(&conn, "srv-r1").unwrap();
+        let restored = server_checklist("srv-r1", "Vega Ledger", "2026-03-01T00:00:00.000Z", vec![ServerItem::simple("x")]);
+        assert!(upsert_list_from_server(&conn, &restored).unwrap());
+        let after = get_checklist(&conn, "srv-r1").unwrap().unwrap();
+        assert!(after.deleted_at.is_none(), "a live server row must clear the tombstone");
+        assert_eq!(crate::db::items::list_for_checklist(&conn, "srv-r1").unwrap().len(), 1);
     }
 
     #[test]

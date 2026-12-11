@@ -149,6 +149,16 @@ pub fn get(conn: &Connection, local_id: &str) -> AppResult<Option<ItemRow>> {
     Ok(conn.query_row(&sql, [local_id], |r| row(r)).optional()?)
 }
 
+/// keep-server conflict resolution (mirror of notes::clear_local_edit): drop
+/// the item's dirty flag so the next pull's reconcile applies server truth.
+pub fn clear_local_edit(conn: &Connection, local_id: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE checklist_items SET dirty=0 WHERE local_id=?1",
+        [local_id],
+    )?;
+    Ok(())
+}
+
 pub fn list_for_checklist(conn: &Connection, checklist_id: &str) -> AppResult<Vec<ItemRow>> {
     let sql = format!("SELECT {COLS} FROM checklist_items WHERE checklist_id=?1 ORDER BY position");
     let mut stmt = conn.prepare(&sql)?;

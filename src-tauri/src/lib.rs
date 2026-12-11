@@ -200,6 +200,7 @@ pub fn run() {
             commands::create_note,
             commands::quick_capture,
             commands::update_note,
+            commands::update_note_checked,
             commands::delete_note,
             commands::list_checklists,
             commands::list_agenda,

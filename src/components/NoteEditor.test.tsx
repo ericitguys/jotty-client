@@ -30,7 +30,7 @@ beforeEach(() => {
   invoke.mockReset();
   invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
     if (cmd === 'get_note') return Promise.resolve({ id: args?.id, title: 'T', content: '<p>hello</p>', category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
-    if (cmd === 'update_note') return Promise.resolve({});
+    if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
     return Promise.resolve(null);
   });
 });
@@ -50,7 +50,7 @@ describe('NoteEditor', () => {
     // idle past the 800ms debounce window (real timers per ruling Q)
     await new Promise((resolve) => setTimeout(resolve, 1100));
     // R16 (P2 storage contract): the save payload is markdown — turndown of the legacy '<p>hello</p>' body.
-    expect(invoke).toHaveBeenCalledWith('update_note', { id: 'n1', title: 'T', content: 'hello', category: 'Work' });
+    expect(invoke).toHaveBeenCalledWith('update_note_checked', { id: 'n1', title: 'T', content: 'hello', category: 'Work', expectedUpdatedAt: null });
   });
 
   it('save button flushes pending edits immediately and refreshes the store', async () => {
@@ -60,7 +60,7 @@ describe('NoteEditor', () => {
     // NO debounce wait — Save must commit right away
     fireEvent.click(screen.getByText('Save'));
     // R16 (P2 storage contract): the save payload is markdown — turndown of the legacy '<p>hello</p>' body.
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('update_note', { id: 'n1', title: 'T', content: 'hello', category: 'Urgent' }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('update_note_checked', { id: 'n1', title: 'T', content: 'hello', category: 'Urgent', expectedUpdatedAt: null }));
     // refreshAll evidence: the store re-pulls the lists
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('list_notes'));
   });
@@ -71,7 +71,7 @@ describe('NoteEditor', () => {
         if (args?.id === 'n2') return Promise.resolve({ id: 'n2', title: 'T2', content: '<p>two</p>', category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
         return Promise.resolve({ id: args?.id, title: 'T', content: '<p>hello</p>', category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
       }
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     const { rerender } = render(<NoteEditor noteId="n1" />);
@@ -80,15 +80,15 @@ describe('NoteEditor', () => {
     await waitFor(() => expect(screen.getByDisplayValue('T2')).toBeInTheDocument());
     // idle past the 800ms debounce window (real timers per ruling Q)
     await new Promise((resolve) => setTimeout(resolve, 1100));
-    const updates = invoke.mock.calls.filter((c) => c[0] === 'update_note');
+    const updates = invoke.mock.calls.filter((c) => c[0] === 'update_note_checked');
     expect(updates.filter((c) => c[1]?.id === 'n1')).toEqual([]);
     for (const c of updates) expect(c[1]?.id).toBe('n2');
   });
 
   it('shows the voice panel with playback and duration when the note has audio', async () => {
-    invoke.mockImplementation((cmd: string) => {
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: '<p>hi</p>', category: 'Home', audioPath: '/data/voice/n1.wav', audioDurationSecs: 65, createdAt: null, updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -106,10 +106,10 @@ describe('NoteEditor', () => {
   });
 
   it('delete audio clears the panel without touching content', async () => {
-    invoke.mockImplementation((cmd: string) => {
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: '<p>hi</p>', category: 'Home', audioPath: '/data/voice/n1.wav', audioDurationSecs: 65, createdAt: null, updatedAt: null, deletedAt: null, dirty: false });
       if (cmd === 'voice_delete_note_audio') return Promise.resolve({ id: 'n1', title: 'T', content: '<p>hi</p>', category: 'Home', audioPath: null, audioDurationSecs: null, createdAt: null, updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -121,9 +121,9 @@ describe('NoteEditor', () => {
 
   it('re-transcribe button calls onRetranscribe with the note id', async () => {
     const onRetranscribe = vi.fn();
-    invoke.mockImplementation((cmd: string) => {
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: '<p>hi</p>', category: 'Home', audioPath: '/data/voice/n1.wav', audioDurationSecs: 65, createdAt: null, updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" onRetranscribe={onRetranscribe} />);
@@ -133,9 +133,9 @@ describe('NoteEditor', () => {
   });
 
   it('brain button sets brain focus on the loaded note', async () => {
-    invoke.mockImplementation((cmd: string) => {
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'note-uuid-123', title: 'T', content: '<p>hi</p>', category: 'Home', createdAt: null, updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     useStore.setState({ listMode: 'notes', selectedNoteId: 'note-uuid-123', brainFocusId: null });
@@ -158,9 +158,9 @@ describe('NoteEditor', () => {
   });
 
   it('selecting a language inside a code block stamps the language class', async () => {
-    invoke.mockImplementation((cmd: string) => {
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: '<pre><code>x = 1</code></pre>', category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -188,7 +188,7 @@ describe('NoteEditor', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Heading' }));
     // idle past the 800ms debounce window (real timers per ruling Q)
     await new Promise((resolve) => setTimeout(resolve, 1100));
-    const updates = invoke.mock.calls.filter((c) => c[0] === 'update_note');
+    const updates = invoke.mock.calls.filter((c) => c[0] === 'update_note_checked');
     expect(updates.length).toBeGreaterThan(0);
     const content = (updates[updates.length - 1][1] as { content: string }).content;
     expect(content).not.toMatch(/^</); // persisted as markdown, not raw HTML
@@ -197,9 +197,9 @@ describe('NoteEditor', () => {
 
   // P2 back-compat fence: legacy HTML notes (startsWith '<') load + edit as today.
   it('loads legacy HTML notes unchanged (startsWith <)', async () => {
-    invoke.mockImplementation((cmd: string) => {
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: '<p>legacy html</p>', category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -215,9 +215,9 @@ describe('NoteEditor', () => {
 
   // P2 storage contract: markdown notes (no '<' prefix) parse into the visual editor.
   it('loads markdown notes (no < prefix) parsed to the visual editor', async () => {
-    invoke.mockImplementation((cmd: string) => {
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: '# Title\n\n- [x] done', category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -280,7 +280,7 @@ describe('NoteEditor', () => {
   it('span-first markdown: Save-flush with NO edits stores the content verbatim (no legacy double-conversion)', async () => {
     invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: SPAN_MD, category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -288,15 +288,15 @@ describe('NoteEditor', () => {
     await waitFor(() => expect(document.querySelector('.tiptap')).not.toBeNull());
     // NO edit — Save flushes the untouched loaded value
     fireEvent.click(screen.getByText('Save'));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('update_note', expect.objectContaining({ id: 'n1' })));
-    const saved = invoke.mock.calls.find((c) => c[0] === 'update_note')?.[1] as { content: string };
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('update_note_checked', expect.objectContaining({ id: 'n1' })));
+    const saved = invoke.mock.calls.find((c) => c[0] === 'update_note_checked')?.[1] as { content: string };
     expect(saved.content).toBe(SPAN_MD);
   });
 
   it('span-first markdown: an EDIT keeps the markdown structure through save (no blob, spans + bullets intact)', async () => {
     invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: SPAN_MD, category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -311,7 +311,7 @@ describe('NoteEditor', () => {
     if (editorFromDom) editorFromDom.commands.insertContentAt('end', ' edited');
     else console.warn('no editor on dom element — falling back');
     await new Promise((resolve) => setTimeout(resolve, 1100)); // past the 800ms debounce (real timers)
-    const updates = invoke.mock.calls.filter((c) => c[0] === 'update_note');
+    const updates = invoke.mock.calls.filter((c) => c[0] === 'update_note_checked');
     expect(updates.length).toBeGreaterThan(0);
     const saved = updates[updates.length - 1][1] as { content: string };
     // structure fences: paragraphs stay separate, bullets stay list items,
@@ -330,14 +330,14 @@ describe('NoteEditor', () => {
     const TABLE_MD = '<table><tr><td>cell a</td></tr></table>\n\n**after table in markdown**';
     invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: TABLE_MD, category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
     await waitFor(() => expect(document.querySelector('.tiptap')).not.toBeNull());
     fireEvent.click(screen.getByText('Save'));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('update_note', expect.objectContaining({ id: 'n1' })));
-    const saved = invoke.mock.calls.find((c) => c[0] === 'update_note')?.[1] as { content: string };
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('update_note_checked', expect.objectContaining({ id: 'n1' })));
+    const saved = invoke.mock.calls.find((c) => c[0] === 'update_note_checked')?.[1] as { content: string };
     expect(saved.content).toBe(TABLE_MD);
   });
 
@@ -351,7 +351,7 @@ describe('NoteEditor', () => {
   it('visual host wrapper: .visual-host class present and unhidden in visual mode', async () => {
     invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ id: 'n1', title: 'T', content: '<p>hi</p>', category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -372,7 +372,7 @@ describe('NoteEditor', () => {
     let serverRow = { id: 'n1', title: 'T', content: '<p>hello</p>', category: 'Home', updatedAt: '2026-01-01T00:00:00.000Z', deletedAt: null as string | null, dirty: false };
     invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ ...serverRow, id: args?.id });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -384,7 +384,7 @@ describe('NoteEditor', () => {
     await waitFor(() => expect(document.querySelector('.tiptap')?.textContent).toContain('master truth'));
     // IDLE reload must not enqueue an update (no autosave churn) — the loaded
     // content rides adopt_server server-side, never a client PUT
-    const updates = invoke.mock.calls.filter((c) => c[0] === 'update_note');
+    const updates = invoke.mock.calls.filter((c) => c[0] === 'update_note_checked');
     expect(updates).toEqual([]);
   });
 
@@ -392,7 +392,7 @@ describe('NoteEditor', () => {
     let serverRow = { id: 'n1', title: 'T', content: '<p>hello</p>', category: 'Home', updatedAt: '2026-01-01T00:00:00.000Z', deletedAt: null as string | null, dirty: false };
     invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'get_note') return Promise.resolve({ ...serverRow, id: args?.id });
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
@@ -406,7 +406,7 @@ describe('NoteEditor', () => {
     expect(screen.getByDisplayValue('T-draft')).toBeInTheDocument();
     // and the draft saves with ITS OWN edit clock base — LWW resolves it
     await new Promise((resolve) => setTimeout(resolve, 1100));
-    expect(invoke).toHaveBeenCalledWith('update_note', { id: 'n1', title: 'T-draft', content: 'hello', category: 'Home' });
+    expect(invoke).toHaveBeenCalledWith('update_note_checked', expect.objectContaining({ id: 'n1', title: 'T-draft', content: 'hello', category: 'Home' }));
   });
 
   it('a keystroke landing mid-gate is never yanked (post-await re-check)', async () => {
@@ -421,7 +421,7 @@ describe('NoteEditor', () => {
         }
         return Promise.resolve({ id: args?.id, title: 'T', content: '<p>hello</p>', category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
       }
-      if (cmd === 'update_note') return Promise.resolve({});
+      if (cmd === 'update_note_checked') return Promise.resolve({ applied: true, row: { id: args?.id ?? 'n1', title: args?.title ?? 'T', content: args?.content ?? '', category: args?.category ?? 'Home', updatedAt: '2026-12-12T00:00:00.000Z', deletedAt: null, dirty: false } });
       return Promise.resolve(null);
     });
     render(<NoteEditor noteId="n1" />);
