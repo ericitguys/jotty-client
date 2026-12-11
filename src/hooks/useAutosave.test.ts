@@ -17,7 +17,7 @@ describe('useAutosave', () => {
     act(() => vi.advanceTimersByTime(1));
     await act(async () => {});
     expect(save).toHaveBeenCalledTimes(1);
-    expect(save).toHaveBeenCalledWith({ title: 'a', content: '123' });
+    expect(save).toHaveBeenCalledWith({ title: 'a', content: '123' }, undefined);
   });
 
   it('flush commits an armed edit immediately and cancels the debounce', async () => {
@@ -27,7 +27,7 @@ describe('useAutosave', () => {
     act(() => vi.advanceTimersByTime(100));
     await act(async () => { await result.current.flush(); });
     expect(save).toHaveBeenCalledTimes(1);
-    expect(save).toHaveBeenCalledWith({ title: 't', content: 'x' });
+    expect(save).toHaveBeenCalledWith({ title: 't', content: 'x' }, undefined);
     // the armed debounce must NOT fire again after the flush
     act(() => vi.advanceTimersByTime(2000));
     await act(async () => {});
@@ -47,7 +47,7 @@ describe('useAutosave', () => {
     result.current.setValue({ title: 't', content: 'v2' });
     await act(async () => { await result.current.flush(); });
     expect(save).toHaveBeenCalledTimes(1);
-    expect(save).toHaveBeenCalledWith({ title: 't', content: 'v2' });
+    expect(save).toHaveBeenCalledWith({ title: 't', content: 'v2' }, undefined);
     // the cancelled debounce (carrying v2) must not double-save
     act(() => vi.advanceTimersByTime(2000));
     await act(async () => {});

@@ -167,18 +167,21 @@ pub(crate) fn content_equal_for_pull(local: &str, server: &str) -> bool {
 /// Adopt the server's verbatim copy (clobber-guard yield): title + category +
 /// the server's stamp, dirty cleared, search index refreshed. Same write shape
 /// as upsert_from_server's apply branch. An OMITTED content field must never
-/// substitute "" (metadata-only merge, kimi round MEDIUM).
+/// substitute "" (metadata-only merge, kimi round MEDIUM). A server-present
+/// note clears the tombstone too (stage-1 review MEDIUM: a push-side yield on
+/// a soft-deleted-but-server-alive row must resurrect it, matching the pull
+/// rule — otherwise the note stays hidden while its row is "clean").
 pub fn adopt_server(conn: &Connection, n: &ServerNote) -> AppResult<()> {
     match &n.content {
         Some(content) => {
             conn.execute(
-                "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=0 WHERE id=?1",
+                "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=0, deleted_at=NULL WHERE id=?1",
                 rusqlite::params![n.id, n.title, content, n.category, n.updated_at],
             )?;
         }
         None => {
             conn.execute(
-                "UPDATE notes SET title=?2, category=?3, updated_at=?4, dirty=0 WHERE id=?1",
+                "UPDATE notes SET title=?2, category=?3, updated_at=?4, dirty=0, deleted_at=NULL WHERE id=?1",
                 rusqlite::params![n.id, n.title, n.category, n.updated_at],
             )?;
         }
@@ -338,6 +341,28 @@ mod tests {
         let after = get(&conn, &local.id).unwrap().unwrap();
         assert_eq!(after.title, "new-title");
         assert!(!after.dirty);
+    }
+
+    #[test]
+    fn adopt_server_resurrects_a_tombstoned_row_and_clear_local_edit_drops_the_clock() {
+        // stage-1 review MEDIUM: a push-side yield (adopt_server) on a row that
+        // is soft-deleted locally but alive server-side must resurrect it, and
+        // the keep-server repair (clear_local_edit) must drop the stale edit
+        // clock entirely so the next pull's LWW gates let server truth through.
+        let conn = db();
+        let local = insert_local(&conn, &NewNote { title: "mine".into(), content: "mine".into(), category: "Home".into() }).unwrap();
+        mark_synced(&conn, &local.id, "2026-01-01T00:00:00.000Z").unwrap();
+        conn.execute("UPDATE notes SET deleted_at='2026-02-01T00:00:00.000Z', dirty=1 WHERE id=?1", [&local.id]).unwrap();
+        let mut theirs = server_note(&local.id, "server-won", "2026-05-01T00:00:00.000Z");
+        theirs.content = Some("server truth".into());
+        adopt_server(&conn, &theirs).unwrap();
+        let after = get(&conn, &local.id).unwrap().unwrap();
+        assert!(after.deleted_at.is_none(), "adopting a server-present copy must resurrect");
+        assert_eq!(after.content, "server truth");
+        // the keep-server repair
+        clear_local_edit(&conn, &local.id).unwrap();
+        let row = get(&conn, &local.id).unwrap().unwrap();
+        assert!(!row.dirty && row.updated_at.is_none(), "clear_local_edit drops dirty + the edit clock");
     }
 
     #[test]

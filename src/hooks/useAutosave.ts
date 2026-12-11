@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 
-export function useAutosave<T>(save: (v: T) => Promise<void>, delayMs = 800) {
+export function useAutosave<T, C = undefined>(save: (v: T, ctx: C | undefined) => Promise<void>, delayMs = 800) {
   const [value, setValue] = useState<T | null>(null);
   const [saving, setSaving] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -16,7 +16,7 @@ export function useAutosave<T>(save: (v: T) => Promise<void>, delayMs = 800) {
     return () => {
       // flush on unmount
       if (timer.current) clearTimeout(timer.current);
-      if (latest.current) void saveRef.current(latest.current);
+      if (latest.current) void saveRef.current(latest.current, undefined);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -34,14 +34,19 @@ export function useAutosave<T>(save: (v: T) => Promise<void>, delayMs = 800) {
       // arm time; read the LIVE ref instead, so every flush path saves the
       // most recent value by construction.
       const toSave = latest.current;
-      try { if (toSave) await saveRef.current(toSave); } finally { setSaving(false); }
+      try { if (toSave) await saveRef.current(toSave, undefined); } finally { setSaving(false); }
     }, delayMs);
   };
 
-  const reset = (v: T) => {
+  const reset = (v: T, ctx?: C) => {
     if (timer.current) {
-      // pending edit belongs to the note saveRef still points at — flush it first
-      if (latest.current) void saveRef.current(latest.current);
+      // pending edit belongs to the note whose context `reset` CARRIES (the
+      // stage-1 review HIGH: a note switch used to flush the old edit AFTER
+      // overwriting the live stamp/id refs — the flush now carries the old
+      // note's id + stamp explicitly). Fire-and-forget stays: the durable
+      // layer's stamp check / op chains make an overlapping second flush
+      // idempotent.
+      if (latest.current) void saveRef.current(latest.current, ctx);
       clearTimeout(timer.current);
     }
     timer.current = null;
@@ -55,7 +60,7 @@ export function useAutosave<T>(save: (v: T) => Promise<void>, delayMs = 800) {
       clearTimeout(timer.current);
       timer.current = null;
     }
-    if (latest.current) await saveRef.current(latest.current);
+    if (latest.current) await saveRef.current(latest.current, undefined);
   };
 
   // pending = an armed autosave or a save in flight — a remote-reload gate

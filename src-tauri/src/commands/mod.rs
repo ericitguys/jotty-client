@@ -83,13 +83,26 @@ pub struct NoteUpdateOutcome {
     pub row: NoteDto,
 }
 
-// 2026-12-12 audit (leaf-E HIGHs, durable-layer fix): the editor's UNMOUNT
+// 2026-12-12 audit (leaf-E HIGHs, durable layer): the editor's UNMOUNT
 // flush and timer saves used to write unconditionally — a retranscribe remount
 // could then let the stale surface overwrite the fresh transcription, and
 // deleting an open note resurrected a soft-deleted row via the same flush.
 // Rules: (1) a row that is soft-deleted refuses updates outright; (2) a caller
 // that passes `expected_updated_at` gets its write DROPPED when the row's
 // stamp moved — the newer intent already landed; the caller keeps its row.
+// (stage-1 review HIGH: the move check parses RFC3339 INSTANTS — the row's
+// stamp may carry the server's format after a mark_synced echo, and a raw
+// string compare would drop the editor's saves until the next sync event.)
+// A row stamp that is only FORMAT-different, or OLDER than the editor's base,
+// has NOT moved past it (instants only move forward), so the write applies.
+fn row_stamp_moved_past_base(pre_updated_at: Option<&str>, expected: &str) -> bool {
+    let parse = |s: &str| s.parse::<chrono::DateTime<chrono::FixedOffset>>().ok();
+    match (pre_updated_at.and_then(parse), parse(expected)) {
+        (Some(row), Some(base)) => row > base, // instants: only a strictly-newer row moved
+        _ => pre_updated_at.is_some() && pre_updated_at != Some(expected), // unparseable: raw fallback
+    }
+}
+
 pub(crate) fn update_note_checked_inner(
     conn: &mut Connection,
     id: &str,
@@ -107,7 +120,7 @@ pub(crate) fn update_note_checked_inner(
         )));
     }
     if let Some(expected) = expected_updated_at {
-        if pre.updated_at.as_deref() != Some(expected) {
+        if row_stamp_moved_past_base(pre.updated_at.as_deref(), expected) {
             return Ok(NoteUpdateOutcome { applied: false, row: NoteDto::from(pre) });
         }
     }
@@ -3236,6 +3249,30 @@ mod tests {
         assert_eq!(r.row.content, "transcribed");
     }
 
+    #[test]
+    fn the_stamp_check_compares_instants_not_strings() {
+        // stage-1 review HIGH: after a mark_synced echo the row's stamp may
+        // carry the SERVER's RFC3339 form ("…Z") while the editor's base is
+        // the client form ("…+00:00"). Equal instants must APPLY; a genuinely
+        // newer row instant must drop, whatever the formats.
+        let mut conn = db();
+        let seeded = seed_note(&conn, "", "v1");
+        let note_id: String = conn
+            .query_row("SELECT id FROM notes WHERE updated_at=?1", [seeded.as_str()], |r| r.get(0))
+            .unwrap();
+        // rewrite the row's stamp into the server's Z + Z-fraction form without
+        // touching content (mark_synced's echo shape)
+        conn.execute("UPDATE notes SET updated_at='2027-03-01T08:00:00.500Z' WHERE id=?1", [&note_id]).unwrap();
+        // editor base = the SAME instant in the client +00:00 form → apply
+        let r_same = update_note_checked_inner(&mut conn, &note_id, Some("2027-03-01T08:00:00.500+00:00"), Some("T".into()), Some("v2".into()), None).unwrap();
+        assert!(r_same.applied, "equal instants in different formats must not drop the save");
+        // rewrite the row forward again; the editor passes the OLD base → drop
+        conn.execute("UPDATE notes SET updated_at='2027-04-01T00:00:00Z' WHERE id=?1", [&note_id]).unwrap();
+        let r_newer = update_note_checked_inner(&mut conn, &note_id, Some("2027-03-01T08:00:00.500+00:00"), Some("T".into()), Some("STALE".into()), None).unwrap();
+        assert!(!r_newer.applied, "a strictly-newer row instant must drop the flush");
+        assert_eq!(crate::db::notes::get(&conn, &note_id).unwrap().unwrap().content, "v2");
+    }
+
 
     // v0.22.3 — the user's exact report: "trying to remove the en hint, hit save,
     // reopen, it's back". The frontend coerces an empty field to null, and the
@@ -3749,6 +3786,55 @@ mod tests {
             msg.contains("pull endpoint boom") || msg.contains("pull failed") || msg.contains("500"),
             "error must include underlying pull failure, got: {msg}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_conflict_server_clears_the_dirty_flags_so_the_pull_can_win() {
+        // stage-1 review MEDIUM: keep-server must REPAIR the row, not just
+        // consume the op — dirty=1 made the pull's dirty-shield keep the very
+        // server copy the user rejected their local edit in favor of.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let s = MockServer::start().await;
+        // notes 500s (the do_sync call still runs; its failure is fine) but the
+        // important assertion is the row state BEFORE/AFTER resolve
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("ignored"))
+            .mount(&s).await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"checklists":[]})))
+            .mount(&s).await;
+
+        let app = tauri::test::mock_app();
+        let state = test_state_with_client(&s.uri()).await;
+        app.manage(state);
+        // seed through the STATE's own db — the resolver locks and mutates that
+        // connection, so the assertions must too
+        {
+            let state = app.state::<AppState>();
+            let conn = state.db.lock().await;
+            let local = crate::db::notes::insert_local(&conn, &crate::db::notes::NewNote {
+                title: "keep-server-me".into(), content: "my edit".into(), category: "Home".into(),
+            }).unwrap();
+            outbox::enqueue(&conn, "update", "note", &local.id, &serde_json::json!({})).unwrap();
+            outbox::mark_conflict(&conn, 1, "409 conflict").unwrap();
+        }
+        // resolve ignores do_sync errors on purpose (the row state is the
+        // contract; the pull failure surfaces through last_pull_error elsewhere)
+        let _ = inner_resolve_conflict(&*app.state::<AppState>(), app.handle(), 1, "server").await;
+
+        {
+            let state = app.state::<AppState>();
+            let conn = state.db.lock().await;
+            let note_id: String = conn.query_row("SELECT id FROM notes WHERE title='keep-server-me'", [], |r| r.get(0)).unwrap();
+            let row = crate::db::notes::get(&conn, &note_id).unwrap().unwrap();
+            assert!(!row.dirty, "keep-server must release the row from its dirty shield");
+            let updated: Option<String> = conn.query_row("SELECT updated_at FROM notes WHERE id=?1", [&note_id], |r| r.get(0)).unwrap();
+            assert!(updated.is_none(), "updated_at=NULL removes the stale edit clock so the LWW gate lets server truth through");
+            let op_state: String = conn.query_row("SELECT state FROM outbox WHERE seq=1", [], |r| r.get(0)).unwrap();
+            assert_eq!(op_state, "done", "the conflict op is consumed by keep-server");
+        }
     }
 
     // ---- offline-launch fix: get_connection must report CONFIGURED

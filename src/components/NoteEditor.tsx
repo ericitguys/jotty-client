@@ -61,9 +61,13 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
   // Storage contract (P2): update_note persists markdown. Editor updates
   // arrive pre-converted (onUpdate); title/category edits carry the last
   // stored value, which may still be legacy HTML as loaded — normalize here
-  // so every save path persists markdown. Payload shape {id,title,content,category} unchanged.
-  const autosave = useAutosave(async (v: { title: string; content: string; category: string }) => {
-    if (!loadedId) return;
+  // so every save path persists markdown. Payload shape {id,title,content,category}.
+  // ctx = the flush context: the note switch's reset flush carries the OLD
+  // note's id + stamp (stage-1 review HIGH) so its durable-layer stamp check
+  // validates against the note the edit belongs to, not the newly-opened one.
+  const autosave = useAutosave(async (v: { title: string; content: string; category: string }, ctx?: { id: string | null; stamp: string | null }) => {
+    const id = ctx?.id ?? loadedId;
+    if (!id) return;
     // FIELD BUG 2026-10-18 #2: legacy detection via isLegacyHtmlDoc (block-level
     // first tag), never bare startsWith('<') — markdown opening with an inline
     // span tag must save verbatim, not be re-turndowned as if it were HTML.
@@ -71,9 +75,10 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
     // 2026-12-12 audit (leaf-E HIGHs): the save is STAMP-CHECKED at the durable
     // layer — when the row moved under this editor (voice retranscribe, delete,
     // another client), the flush is dropped instead of overwriting what landed.
-    const outcome = await api.updateNoteChecked(loadedId, v.title, content, v.category, loadedStampRef.current);
-    if (outcome.applied) {
-      // advance the known stamp so later sync events don't self-reload (leaf-E LOW)
+    const outcome = await api.updateNoteChecked(id, v.title, content, v.category, ctx?.stamp ?? loadedStampRef.current);
+    if (outcome && outcome.applied && (!ctx || ctx.id === id)) {
+      // advance the known stamp so later sync events don't self-reload (leaf-E LOW);
+      // a ctx flush belongs to a note this surface may have moved off — don't touch the live ref
       loadedStampRef.current = outcome.row.updatedAt ?? loadedStampRef.current;
     }
     await refreshAll();
@@ -82,6 +87,9 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
   useEffect(() => {
     setIsMarkdownMode(false); // note switch leaves markdown mode (stale-draft guard)
     let cancelled = false;
+    // the switch's pending-flush context (stage-1 review HIGH): the reset's
+    // flush must carry the OLD note's id + stamp while they are still current
+    const prev = { id: loadedId, stamp: loadedStampRef.current };
     (async () => {
       const note: NoteDto | null = await api.getNote(noteId);
       if (cancelled || !note) return; // missing note: leave the editor inert
@@ -90,7 +98,7 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
       setAudioPath(note.audioPath);
       setAudioDur(note.audioDurationSecs);
       loadedStampRef.current = note.updatedAt;
-      autosave.reset({ title: note.title, content: note.content, category: note.category });
+      autosave.reset({ title: note.title, content: note.content, category: note.category }, prev);
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
