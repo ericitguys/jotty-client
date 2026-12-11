@@ -153,9 +153,12 @@ describe('NoteList card wall (v0.27.0)', () => {
 
   it('card wall css: notes = masonry columns (3 base, 4 @1600+, 2 @1024-, 1 @700-)', () => {
     const noComments = cssText().replace(/\/\*[\s\S]*?\*\//g, '');
-    expect(noComments).toContain('#notes ul {\n  column-gap: 14px;\n  column-count: 3;\n}');
+    expect(noComments).toContain('#notes ul {\n  column-gap: 18px;\n  column-count: 3;\n}');
     expect(noComments).toContain('@media (min-width: 1600px) {\n  #notes ul {\n    column-count: 4;\n  }\n}');
     expect(noComments).toContain('@media (max-width: 1024px) {\n  #notes ul {\n    column-count: 2;\n  }\n}');
     expect(noComments).toContain('#notes ul {\n    column-count: 1;\n  }');
+    // multicol has no row-gap: stacked cards NEED a per-card margin, notes-only
+    // (the checklists wall is a grid — its gap already spaces both axes)
+    expect(noComments).toContain('#notes li {\n  margin-bottom: 14px;\n}');
   });
 });

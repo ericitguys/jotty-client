@@ -322,7 +322,7 @@ li.selected .count { color: var(--accent-strong-text); }
    spec (§3.2); upstream round-robins. Look is the contract, not item order. */
 #notes ul, #checklists ul { list-style: none; padding: 0; margin: 0; }
 #notes ul {
-  column-gap: 14px;
+  column-gap: 18px; /* was 14 — Adama: "add space between the rectangles" */
   column-count: 3;
 }
 @media (min-width: 1600px) {
@@ -368,6 +368,13 @@ li.selected .count { color: var(--accent-strong-text); }
   background: var(--row-hover);
   border-color: var(--accent);
   box-shadow: var(--shadow-1);
+}
+/* Vertical separation is NOTES-ONLY: #notes ul is CSS multicol, which has no
+   row-gap — without a card margin the stacked cards sit border-to-border
+   (2026-12-11 "very squish" report). The checklists wall is a grid whose
+   gap already spaces both axes; a shared margin would double-space it. */
+#notes li {
+  margin-bottom: 14px;
 }
 /* selected-row rules (line 325 block + li.selected .chip) STAY untouched —
    byte-frozen rider-c fence; a selected row can no longer paint (full swap). */

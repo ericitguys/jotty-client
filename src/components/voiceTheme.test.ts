@@ -198,3 +198,28 @@ describe('sidebar desktop rail (2026-12-11 UX ask): roomier width + no visible s
     expect(rule('#sidebar::-webkit-scrollbar')).toContain('display: none');
   });
 });
+
+describe('notes wall breathing room (2026-12-11 UX ask: stacked cards were flush)', () => {
+  // Line-anchored lookup on a COMMENT-STRIPPED copy (task-5 pattern, same
+  // helper as the sidebar describe above).
+  const cssAnchored = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rule = (sel: string) => {
+    const escaped = sel.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');
+    const m = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{`).exec(cssAnchored);
+    expect(m, `${sel} exists`).not.toBeNull();
+    const braces = cssAnchored.indexOf('{', m!.index);
+    return cssAnchored.slice(braces + 1, cssAnchored.indexOf('}', braces));
+  };
+
+  it('note cards carry real vertical separation (CSS multicol has no row-gap)', () => {
+    // column-gap only spaces columns sideways; without a per-card margin the
+    // stacked cards in one column sit border-to-border (the squish report)
+    expect(rule('#notes li')).toContain('margin-bottom: 14px;');
+  });
+
+  it('the SHARED card rule stays margin-free (checklists grid gap would double-space)', () => {
+    const shared = /(?:^|\n)\s*#notes li, #checklists li\s*\{([^}]*)\}/.exec(cssAnchored);
+    expect(shared, 'shared card rule exists').not.toBeNull();
+    expect(shared![1]).not.toContain('margin');
+  });
+});
