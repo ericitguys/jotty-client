@@ -5,3 +5,6 @@ src-tauri/gen/
 dev/data/
 dev/config/
 dev/cache/
+gates/
+*.apk
+src-tauri/src/headless.rs
