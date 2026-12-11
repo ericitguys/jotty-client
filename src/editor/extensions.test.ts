@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { Editor } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import Link from '@tiptap/extension-link';
@@ -10,11 +10,22 @@ import { DEFAULT_MERMAID } from './extensions/diagrams';
 import { convertHtmlToMarkdown, convertMarkdownToHtml } from './markdown';
 
 function editorWith(content: string): Editor {
-  return new Editor({
+  const ed = new Editor({
     extensions: noteEditorExtensions(),
     content,
   });
+  editors.push(ed);
+  return ed;
 }
+
+// Tiptap's constructor spins a live EditorView (offscreen element). A view
+// whose DOMObserver flush timer fires after the test env tears down makes
+// vitest exit 1 with an "uncaught ReferenceError: document is not defined"
+// even at 0 failures — destroy every editor created in each test.
+const editors: Editor[] = [];
+afterEach(() => {
+  for (const ed of editors.splice(0)) ed.destroy();
+});
 
 describe('note editor code-block languages', () => {
   it('CODE_LANGS covers the common languages including python and rust', () => {
