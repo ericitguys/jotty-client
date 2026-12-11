@@ -358,7 +358,7 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                     },
                     Err(e) => Err(e),
                 }
-                ("checklist_item", "reorder") => match rebuild_replay(conn, client, &item_list_id, &payload).await {
+                ("checklist_item", "reorder") => match reorder_endpoint_replay(conn, client, &item_list_id, &payload).await {
                     Ok(()) => Ok(()),
                     Err(e) => Err(e),
                 }
@@ -623,6 +623,146 @@ fn resolve_parent_path(
     )
     .map(Some)
     .ok_or_else(|| AppError::Other(format!("unresolved item op {parent_local_id}")))
+}
+
+/// #11 (2026-12-11): non-destructive replay of a queued reorder via the
+/// upstream `PUT /api/checklists/{id}/items/reorder` endpoint (1.25.0+;
+/// live-probed on 1.28.0 — stable ids are preserved, a moved parent carries
+/// its subtree, completed/targetDate ride along; child anchors NEST, so
+/// anchoring stays top-level-only). The desired top-level order comes from
+/// the queued payload (local ids); each desired row resolves to a stable
+/// server id (server_item_id first, exact stored text second); rows mapped
+/// by text adopt the stable id for future resolves. ANY unresolvable row
+/// falls back to the destructive `rebuild_replay` BEFORE any endpoint call
+/// (locked design default: never partly reordered).
+async fn reorder_endpoint_replay(
+    conn: &Connection,
+    client: &JottyClient,
+    list_id: &str,
+    payload: &serde_json::Value,
+) -> AppResult<()> {
+    let ordered: Vec<String> = payload["ordered_top_level_ids"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let rows = items::list_for_checklist(conn, list_id)?;
+    // M1-guard equivalent (rebuild pre-wipe ruling): every top-level local row
+    // must appear in the payload's ordered ids — else sentinel conflict before
+    // any call.
+    if rows
+        .iter()
+        .any(|r| r.parent_id.is_none() && !ordered.contains(&r.local_id))
+    {
+        return Err(AppError::Other(format!(
+            "unresolved item op {list_id} (reorder payload missing a top-level row)"
+        )));
+    }
+    let snap = fetch_list_snapshot(client, list_id).await?;
+    // snapshot top-level rows in server position order
+    let server_top: Vec<(Option<&String>, &String)> = snap
+        .items
+        .iter()
+        .map(|it| (it.id.as_ref(), &it.text))
+        .collect();
+
+    // map desired rows -> stable server ids
+    let mut want: Vec<String> = Vec::with_capacity(ordered.len());
+    let mut adopt: Vec<(String, String)> = Vec::new(); // (local_id, stable id) for text-mapped rows
+    for local_id in &ordered {
+        let row = rows
+            .iter()
+            .find(|r| r.parent_id.is_none() && &r.local_id == local_id)
+            .ok_or_else(|| {
+                AppError::Other(format!(
+                    "unresolved item op {list_id} (reorder payload missing a top-level row)"
+                ))
+            })?;
+        let by_id = row.server_item_id.as_ref().filter(|sid| {
+            server_top
+                .iter()
+                .any(|(other, _)| other.map(|o| o.as_str()) == Some(sid.as_str()))
+        });
+        let stable = match by_id {
+            Some(sid) => Some(sid.clone()),
+            None => server_top
+                .iter()
+                .find(|(_, text)| text.as_str() == row.text.as_str())
+                .and_then(|(sid, _)| sid.as_deref().map(|s| s.to_string())),
+        };
+        match stable {
+            Some(sid) => {
+                if row.server_item_id.is_none() {
+                    adopt.push((row.local_id.clone(), sid.clone()));
+                }
+                want.push(sid);
+            }
+            // locked default: unresolvable -> the rebuild fallback, atomically
+            None => return rebuild_replay(conn, client, list_id, payload).await,
+        }
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if want.iter().any(|sid| !seen.insert(sid.clone())) {
+            return Err(AppError::Other(format!(
+                "unresolved item op {list_id} (duplicate stable id mapping in reorder payload)"
+            )));
+        }
+    }
+
+    let current: Vec<String> = server_top
+        .iter()
+        .map(|(sid, _)| sid.as_deref().map(|s| s.to_string()).unwrap_or_default())
+        .collect();
+    let steps = reorder_steps(&current, &want)?;
+    for (active, over, before) in steps {
+        client
+            .reorder_item_move(list_id, &active, &over, before, false)
+            .await?;
+    }
+    for (local_id, sid) in adopt {
+        conn.execute(
+            "UPDATE checklist_items SET server_item_id=?2 WHERE local_id=?1",
+            rusqlite::params![local_id, sid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Minimal move sequence turning `current` (server top-level stable-id order)
+/// into `want` (desired order): prefix-fixing simulation. Index `i` is fixed
+/// once and never re-touched; each emitted step anchors on a TOP-LEVEL row
+/// (position 0 anchors before the simulated current first item — upstream
+/// child anchors nest, and these moves must stay top-level). Server rows that
+/// are absent from `want` trail at the end (never deleted — the endpoint
+/// replay is non-destructive by design).
+fn reorder_steps(
+    current: &[String],
+    want: &[String],
+) -> AppResult<Vec<(String, String, bool)>> {
+    let mut sim: Vec<String> = current.to_vec();
+    let mut steps: Vec<(String, String, bool)> = Vec::new();
+    for (i, target) in want.iter().enumerate() {
+        if sim.get(i) == Some(target) {
+            continue;
+        }
+        let j = sim
+            .iter()
+            .position(|sid| sid == target)
+            .ok_or_else(|| {
+                AppError::Other("reorder target vanished from snapshot mid-derivation".into())
+            })?;
+        // the prefix [0..i) already equals want[0..i) and want entries are
+        // unique/sourced from the snapshot, so j >= i strictly here
+        let (anchor, before) = if i == 0 {
+            (sim[0].clone(), true)
+        } else {
+            (want[i - 1].clone(), false)
+        };
+        sim.remove(j);
+        sim.insert(i, target.clone());
+        steps.push((target.clone(), anchor, before));
+    }
+    Ok(steps)
 }
 
 async fn rebuild_replay(
@@ -1023,26 +1163,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reorder_replays_as_rebuild() {
+    async fn reorder_unresolvable_rows_fall_back_to_rebuild() {
+        // #11 (2026-12-11): the happy path now replays via PUT items/reorder;
+        // the destructive rebuild lives on ONLY as the fallback when a desired
+        // row cannot resolve to a stable upstream id (locked design default):
+        // row b carries no server_item_id and its text drifted from the
+        // server's "renamed-b" — text match fails -> whole op falls back.
         let s = MockServer::start().await;
-        // GET /api/checklists is CALL-COUNTED (binding ruling): call 1 returns the
-        // original order [a(false), b(true)]; calls 2+ return the rebuilt order
-        // [b(true), a(false)] — the post-rebuild reconcile fetch must see the new
-        // server state. The impl makes exactly 2 GET calls for one reorder op
-        // (group snapshot + post-group re-fetch).
+        // GET /api/checklists is CALL-COUNTED: call 1 = the arm's snapshot
+        // (pre-fallback server state); calls 2+ = the post-rebuild re-fetch,
+        // which must see the rebuilt order. Exactly 2 GET calls for one op.
         let get_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         Mock::given(method("GET")).and(path("/api/checklists"))
             .respond_with(move |_req: &_| {
                 let n = get_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let items = if n == 0 {
                     serde_json::json!([
-                        {"id":"srv-a","index":0,"text":"a","completed":false},
-                        {"id":"srv-b","index":1,"text":"b","completed":true}
+                        {"id":"srv-b","index":0,"text":"renamed-b","completed":true},
+                        {"id":"srv-a","index":1,"text":"a","completed":false}
                     ])
                 } else {
                     serde_json::json!([
-                        {"id":"srv-b","index":0,"text":"b","completed":true},
-                        {"id":"srv-a","index":1,"text":"a","completed":false}
+                        {"id":"srv-new-b","index":0,"text":"b","completed":true},
+                        {"id":"srv-new-a","index":1,"text":"a","completed":false}
                     ])
                 };
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -1051,7 +1194,8 @@ mod tests {
                 }))
             })
             .mount(&s).await;
-        // rebuild: delete 1 (b) then 0 (a); recreate b, a; then re-check the recreated completed item
+        // rebuild cascade: delete 1 (b) then 0 (a); recreate b, a; re-check the
+        // recreated completed item (b recreated first -> path "0")
         for p in ["1", "0"] {
             Mock::given(method("DELETE")).and(path(format!("/api/checklists/l1/items/{p}")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
@@ -1060,17 +1204,21 @@ mod tests {
         Mock::given(method("POST")).and(path("/api/checklists/l1/items"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
             .mount(&s).await;
-        // re-check the recreated completed item (b recreated first -> path "0")
         Mock::given(method("PUT")).and(path("/api/checklists/l1/items/0/check"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
             .mount(&s).await;
+        // NO reorder PUT may fire on the fallback path
+        Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(0)
+            .mount(&s).await;
         let mut conn = db();
         conn.execute("INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','L','Home','simple','2024-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0)", []).unwrap();
-        // two local items a,b already synced with server_paths
+        // two local rows: NO server_item_id stamps, server_paths only
         let a = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "a".into(), status: None, priority: None, target_date: None }).unwrap();
         let b = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "b".into(), status: None, priority: None, target_date: None }).unwrap();
-        conn.execute("UPDATE checklist_items SET server_path='0', dirty=0 WHERE local_id=?1", [&a.local_id]).unwrap();
         conn.execute("UPDATE checklist_items SET server_path='1', dirty=0, completed=1 WHERE local_id=?1", [&b.local_id]).unwrap();
+        conn.execute("UPDATE checklist_items SET server_path='0', dirty=0 WHERE local_id=?1", [&a.local_id]).unwrap();
         // reorder: b first
         outbox::enqueue(&conn, "reorder", "checklist_item", "l1",
             &serde_json::json!({"checklist_id": "l1", "ordered_top_level_ids": [b.local_id, a.local_id]})).unwrap();
@@ -1078,11 +1226,241 @@ mod tests {
         let stats = push_pending(&mut conn, &client).await.unwrap();
         assert_eq!(stats.pushed, 1);
         assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+        s.verify().await; // the expect(0) reorder mock + fallback cascade shape
         // post-rebuild reconcile re-imports server items in the new order
         let items = crate::db::items::list_for_checklist(&conn, "l1").unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].text, "b");
         assert_eq!(items[1].text, "a");
+    }
+
+    // ===== #11: the endpoint replay arm (non-destructive PUT items/reorder) =====
+
+    /// Call-order-dependent GET responder for the /api/checklists index:
+    /// the arm's snapshot sees `pre`, every subsequent (group-end) fetch sees `post`.
+    fn reorder_index_responder(pre: serde_json::Value, post: serde_json::Value)
+        -> impl Fn(&wiremock::Request) -> serde_json::Value + Send + Sync + 'static {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        move |_req: &_| {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let items = if n == 0 { pre.clone() } else { post.clone() };
+            serde_json::json!({
+                "checklists": [{"id":"l1","title":"L","category":"Home","items": items,
+                    "createdAt":"2024-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z"}]
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn reorder_replays_via_endpoint_minimal_moves() {
+        // server [alpha, beta, gamma] -> desired [gamma, beta, alpha]:
+        // two endpoint moves (gamma before alpha; beta after gamma), ZERO deletes.
+        let s = MockServer::start().await;
+        let pre = serde_json::json!([
+            {"id":"srv-a","index":0,"text":"alpha","completed":false},
+            {"id":"srv-b","index":1,"text":"beta","completed":false},
+            {"id":"srv-g","index":2,"text":"gamma","completed":false}
+        ]);
+        let post = serde_json::json!([
+            {"id":"srv-g","index":0,"text":"gamma","completed":false},
+            {"id":"srv-b","index":1,"text":"beta","completed":false},
+            {"id":"srv-a","index":2,"text":"alpha","completed":false}
+        ]);
+        let responder = reorder_index_responder(pre, post);
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(move |req: &_| ResponseTemplate::new(200).set_body_json(responder(req)))
+            .mount(&s).await;
+        let step1 = Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "activeItemId": "srv-g", "overItemId": "srv-a", "position": "before", "isDropInto": false })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(1)
+            .mount(&s).await;
+        let step2 = Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "activeItemId": "srv-b", "overItemId": "srv-g", "position": "after", "isDropInto": false })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(1)
+            .mount(&s).await;
+        let no_delete = Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute("INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','L','Home','simple','2024-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0)", []).unwrap();
+        // rows already locally re-ordered (drag ran command-time): gamma, beta, alpha
+        let a = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "alpha".into(), status: None, priority: None, target_date: None }).unwrap();
+        let b = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "beta".into(), status: None, priority: None, target_date: None }).unwrap();
+        let g = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "gamma".into(), status: None, priority: None, target_date: None }).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-g', server_path='2', position=0, dirty=0 WHERE local_id=?1", [&g.local_id]).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-b', server_path='1', position=1, dirty=0 WHERE local_id=?1", [&b.local_id]).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-a', server_path='0', position=2, dirty=0 WHERE local_id=?1", [&a.local_id]).unwrap();
+        outbox::enqueue(&conn, "reorder", "checklist_item", "l1",
+            &serde_json::json!({"checklist_id": "l1", "ordered_top_level_ids": [g.local_id, b.local_id, a.local_id]})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.pushed, 1);
+        assert_eq!(stats.conflicts, 0);
+        assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+        s.verify().await;
+        // rows keep their stable ids + carried metadata (no re-create touched them)
+        let items = crate::db::items::list_for_checklist(&conn, "l1").unwrap();
+        assert_eq!(items[0].server_item_id.as_deref(), Some("srv-g"));
+        assert_eq!(items[2].server_item_id.as_deref(), Some("srv-a"));
+        let _ = (step1, step2, no_delete);
+    }
+
+    #[tokio::test]
+    async fn reorder_endpoint_noop_when_order_matches() {
+        // server already equals the desired order -> ZERO reorder PUTs
+        let s = MockServer::start().await;
+        let same = serde_json::json!([
+            {"id":"srv-a","index":0,"text":"alpha","completed":false},
+            {"id":"srv-b","index":1,"text":"beta","completed":false}
+        ]);
+        let responder = reorder_index_responder(same.clone(), same);
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(move |req: &_| ResponseTemplate::new(200).set_body_json(responder(req)))
+            .mount(&s).await;
+        let no_reorder = Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute("INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','L','Home','simple','2024-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0)", []).unwrap();
+        let a = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "alpha".into(), status: None, priority: None, target_date: None }).unwrap();
+        let b = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "beta".into(), status: None, priority: None, target_date: None }).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-a', server_path='0', position=0, dirty=0 WHERE local_id=?1", [&a.local_id]).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-b', server_path='1', position=1, dirty=0 WHERE local_id=?1", [&b.local_id]).unwrap();
+        outbox::enqueue(&conn, "reorder", "checklist_item", "l1",
+            &serde_json::json!({"checklist_id": "l1", "ordered_top_level_ids": [a.local_id, b.local_id]})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.pushed, 1);
+        assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+        s.verify().await;
+        let _ = no_reorder;
+    }
+
+    #[tokio::test]
+    async fn reorder_endpoint_extra_server_row_survives_trailing() {
+        // server [alpha, ghost, beta, gamma]; desired [gamma, beta, alpha] fixes
+        // only the prefix — the server-only row trails, is NEVER deleted
+        // (non-destructive upgrade over the wipe).
+        let s = MockServer::start().await;
+        let pre = serde_json::json!([
+            {"id":"srv-a","index":0,"text":"alpha","completed":false},
+            {"id":"srv-x","index":1,"text":"ghost","completed":false},
+            {"id":"srv-b","index":2,"text":"beta","completed":false},
+            {"id":"srv-g","index":3,"text":"gamma","completed":false}
+        ]);
+        let post = serde_json::json!([
+            {"id":"srv-g","index":0,"text":"gamma","completed":false},
+            {"id":"srv-a","index":1,"text":"alpha","completed":false},
+            {"id":"srv-b","index":2,"text":"beta","completed":false},
+            {"id":"srv-x","index":3,"text":"ghost","completed":false}
+        ]);
+        let responder = reorder_index_responder(pre, post);
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(move |req: &_| ResponseTemplate::new(200).set_body_json(responder(req)))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .mount(&s).await;
+        let no_delete = Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute("INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','L','Home','simple','2024-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0)", []).unwrap();
+        let a = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "alpha".into(), status: None, priority: None, target_date: None }).unwrap();
+        let b = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "beta".into(), status: None, priority: None, target_date: None }).unwrap();
+        let g = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "gamma".into(), status: None, priority: None, target_date: None }).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-g', server_path='3', position=0, dirty=0 WHERE local_id=?1", [&g.local_id]).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-b', server_path='2', position=1, dirty=0 WHERE local_id=?1", [&b.local_id]).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-a', server_path='0', position=2, dirty=0 WHERE local_id=?1", [&a.local_id]).unwrap();
+        outbox::enqueue(&conn, "reorder", "checklist_item", "l1",
+            &serde_json::json!({"checklist_id": "l1", "ordered_top_level_ids": [g.local_id, b.local_id, a.local_id]})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.pushed, 1);
+        assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+        s.verify().await; // the expect(0) DELETE proves the ghost survives
+        let _ = no_delete;
+    }
+
+    #[tokio::test]
+    async fn reorder_text_fallback_stamps_server_ids() {
+        // rows WITHOUT server_item_id resolve by exact text; after the replay
+        // the stable ids are adopted onto the rows (future resolves get fast).
+        let s = MockServer::start().await;
+        let pre = serde_json::json!([
+            {"id":"srv-a","index":0,"text":"alpha","completed":false},
+            {"id":"srv-b","index":1,"text":"beta","completed":false}
+        ]);
+        let post = serde_json::json!([
+            {"id":"srv-b","index":0,"text":"beta","completed":false},
+            {"id":"srv-a","index":1,"text":"alpha","completed":false}
+        ]);
+        let responder = reorder_index_responder(pre, post);
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(move |req: &_| ResponseTemplate::new(200).set_body_json(responder(req)))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute("INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','L','Home','simple','2024-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0)", []).unwrap();
+        let a = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "alpha".into(), status: None, priority: None, target_date: None }).unwrap();
+        let b = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "beta".into(), status: None, priority: None, target_date: None }).unwrap();
+        conn.execute("UPDATE checklist_items SET server_path='1', position=0, dirty=0 WHERE local_id=?1", [&b.local_id]).unwrap();
+        conn.execute("UPDATE checklist_items SET server_path='0', position=1, dirty=0 WHERE local_id=?1", [&a.local_id]).unwrap();
+        outbox::enqueue(&conn, "reorder", "checklist_item", "l1",
+            &serde_json::json!({"checklist_id": "l1", "ordered_top_level_ids": [b.local_id, a.local_id]})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.pushed, 1);
+        assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+        let items = crate::db::items::list_for_checklist(&conn, "l1").unwrap();
+        assert_eq!(items[0].server_item_id.as_deref(), Some("srv-b"));
+        assert_eq!(items[1].server_item_id.as_deref(), Some("srv-a"));
+    }
+
+    #[tokio::test]
+    async fn reorder_endpoint_404_marks_conflict() {
+        let s = MockServer::start().await;
+        let pre = serde_json::json!([
+            {"id":"srv-a","index":0,"text":"alpha","completed":false},
+            {"id":"srv-b","index":1,"text":"beta","completed":false}
+        ]);
+        let post = serde_json::json!([
+            {"id":"srv-b","index":0,"text":"beta","completed":false},
+            {"id":"srv-a","index":1,"text":"alpha","completed":false}
+        ]);
+        let responder = reorder_index_responder(pre, post);
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(move |req: &_| ResponseTemplate::new(200).set_body_json(responder(req)))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({"error":"Item not found"})))
+            .expect(1)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute("INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','L','Home','simple','2024-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0)", []).unwrap();
+        let a = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "alpha".into(), status: None, priority: None, target_date: None }).unwrap();
+        let b = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "beta".into(), status: None, priority: None, target_date: None }).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-b', server_path='1', position=0, dirty=0 WHERE local_id=?1", [&b.local_id]).unwrap();
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-a', server_path='0', position=1, dirty=0 WHERE local_id=?1", [&a.local_id]).unwrap();
+        outbox::enqueue(&conn, "reorder", "checklist_item", "l1",
+            &serde_json::json!({"checklist_id": "l1", "ordered_top_level_ids": [b.local_id, a.local_id]})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.conflicts, 1);
+        let state: String = conn.query_row(
+            "SELECT state FROM outbox WHERE entity='checklist_item' AND op_type='reorder'", [], |r| r.get(0)).unwrap();
+        assert_eq!(state, "conflict");
+        assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
     }
 
     #[tokio::test]

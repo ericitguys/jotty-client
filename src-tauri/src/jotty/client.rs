@@ -452,6 +452,25 @@ impl JottyClient {
         Ok(())
     }
 
+    /// #11 (2026-12-11): upstream reorder — PUT /api/checklists/{id}/items/reorder.
+    /// Live-probed wire (upstream 1.28.0): body {activeItemId, overItemId,
+    /// position: "before"|"after", isDropInto}; 200 {"success":true}; stable
+    /// item ids are preserved through the move (no re-creation), a moved
+    /// parent carries its subtree, and child anchors nest (the caller anchors
+    /// top-level rows only). Unknown ids 404 {"error":"Item not found"}.
+    pub async fn reorder_item_move(&self, list_id: &str, active_item_id: &str, over_item_id: &str, before: bool, drop_into: bool) -> AppResult<()> {
+        self.api_send::<serde_json::Value>(
+            reqwest::Method::PUT, &format!("/api/checklists/{list_id}/items/reorder"),
+            serde_json::json!({
+                "activeItemId": active_item_id,
+                "overItemId": over_item_id,
+                "position": if before { "before" } else { "after" },
+                "isDropInto": drop_into,
+            }),
+        ).await?;
+        Ok(())
+    }
+
     pub async fn delete_item(&self, list_id: &str, path: &str) -> AppResult<()> {
         self.api_send::<serde_json::Value>(reqwest::Method::DELETE, &format!("/api/checklists/{list_id}/items/{path}"), serde_json::json!({})).await?;
         Ok(())

@@ -46,9 +46,10 @@ re-check completed → blanket `dirty=0` → empty-reconcile. That replay:
       or at i=0 anchor the simulated current first item + `position:"before"`. ≤N−1 calls, prefix
       monotone; server rows absent from the desired set survive trailing (NON-destructive upgrade
       over the wipe; shared/solo server-side rows are not deleted by a client reorder).
-   5. Adopt stable ids: rows mapped by TEXT get `server_item_id`/`server_path` stamped from the
-      snapshot at that point (accelerates future resolution; no blanket `dirty=0`, no empty
-      reconcile — the group-end pull runs normally and reconcile-by-id needs no wipe).
+   5. Adopt stable ids: rows mapped by TEXT get `server_item_id` stamped from
+      the snapshot at that point (accelerates future resolves; `server_path`
+      stays reconcile-owned — no blanket `dirty=0`, no empty reconcile — the
+      group-end pull runs normally and reconcile-by-id needs no wipe).
 4. **Out-list:** child-row drag, kanban card drag, UI changes, payload-shape migration — all out.
 
 ## Test matrix (wiremock, mirroring push.rs test style)
