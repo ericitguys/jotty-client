@@ -76,15 +76,53 @@ pub fn upsert_from_server(conn: &Connection, n: &ServerNote) -> AppResult<bool> 
         if dirty == 1 {
             return Ok(false); // local pending ops win until pushed
         }
-        if let Some(lu) = local_updated {
-            if lu >= n.updated_at {
-                return Ok(false); // LWW: local not older
+        let local_content: String = conn
+            .query_row(
+                "SELECT content FROM notes WHERE id=?1",
+                [&n.id],
+                |r| r.get::<_, Option<String>>(0).map(|c| c.unwrap_or_default()),
+            )?;
+        match n.content {
+            Some(ref server_content) => {
+                if content_equal_for_pull(&local_content, &server_content) {
+                    // Contents agree — only the stamp LWW decides (no churn):
+                    // title/category still merge when the server moved.
+                    if let Some(lu) = local_updated {
+                        if lu >= n.updated_at {
+                            return Ok(false); // LWW: local not older
+                        }
+                    }
+                    conn.execute(
+                        "UPDATE notes SET title=?2, category=?3, created_at=?4, updated_at=?5, dirty=0 WHERE id=?1",
+                        rusqlite::params![n.id, n.title, n.category, n.created_at, n.updated_at],
+                    )?;
+                } else {
+                    // TRUTH-WIN (2026-12-11 staleness report): a clean row owns
+                    // no pending push work, so the server's actual content is
+                    // authoritative whenever it differs — regardless of the
+                    // stamps. Upstream updatedAt is downstream of file writes
+                    // and can sort behind a client-side stamp, which left the
+                    // phone pinned on v1 while the web UI served v2.
+                    conn.execute(
+                        "UPDATE notes SET title=?2, content=?3, category=?4, created_at=?5, updated_at=?6, dirty=0 WHERE id=?1",
+                        rusqlite::params![n.id, n.title, server_content, n.category, n.created_at, n.updated_at],
+                    )?;
+                }
+            }
+            None => {
+                // Metadata-only merge: never substitute "" for an omitted
+                // content field (the old unwrap_or_default blanked content).
+                if let Some(lu) = local_updated {
+                    if lu >= n.updated_at {
+                        return Ok(false); // LWW: local not older
+                    }
+                }
+                conn.execute(
+                    "UPDATE notes SET title=?2, category=?3, created_at=?4, updated_at=?5, dirty=0 WHERE id=?1",
+                    rusqlite::params![n.id, n.title, n.category, n.created_at, n.updated_at],
+                )?;
             }
         }
-        conn.execute(
-            "UPDATE notes SET title=?2, content=?3, category=?4, created_at=?5, updated_at=?6, dirty=0 WHERE id=?1",
-            rusqlite::params![n.id, n.title, n.content.clone().unwrap_or_default(), n.category, n.created_at, n.updated_at],
-        )?;
     } else {
         conn.execute(
             "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES (?1,?2,?3,?4,?5,?6,0)",
@@ -93,6 +131,15 @@ pub fn upsert_from_server(conn: &Connection, n: &ServerNote) -> AppResult<bool> 
     }
     fts_refresh(conn, &n.id)?;
     Ok(true)
+}
+
+/// Pull-equality normalize: the server trims trailing newlines/whitespace on
+/// every write, so a trailing-only difference is the SAME note (converged).
+/// ZWSP spacer markers (U+200B) are CONTENT — the predicate matches ASCII
+/// whitespace only, so markers never get normalized away.
+fn content_equal_for_pull(local: &str, server: &str) -> bool {
+    let end = |c: char| matches!(c, '\n' | '\r' | ' ' | '\t');
+    local.trim_end_matches(end) == server.trim_end_matches(end)
 }
 
 /// Entropy title for capture-zone notes (spec 2026-10-06 section 3): `cap_<epochms>_<rand4>`.
@@ -231,12 +278,80 @@ mod tests {
         // dirty local: server copy must not clobber
         assert!(!upsert_from_server(&conn, &server_note(&local.id, "theirs", "2099-01-01T00:00:00.000Z")).unwrap());
         mark_synced(&conn, &local.id, "2026-01-01T00:00:00.000Z").unwrap();
-        // older server update loses
-        assert!(!upsert_from_server(&conn, &server_note(&local.id, "old", "2025-01-01T00:00:00.000Z")).unwrap());
+        // older server copy with the SAME content loses (stamp LWW, no churn;
+        // truth-win only fires on real content divergence)
+        let mut same = server_note(&local.id, "old", "2025-01-01T00:00:00.000Z");
+        same.content = Some("".into());
+        assert!(!upsert_from_server(&conn, &same).unwrap());
         // newer server update wins
         assert!(upsert_from_server(&conn, &server_note(&local.id, "new-title", "2027-01-01T00:00:00.000Z")).unwrap());
         let after = get(&conn, &local.id).unwrap().unwrap();
         assert_eq!(after.title, "new-title");
+        assert!(!after.dirty);
+    }
+
+    #[test]
+    fn pull_truth_wins_on_content_divergence_even_when_the_stamp_sorts_older() {
+        // Staleness report (2026-12-11, phone sync): desktop pushed v2, the web
+        // UI showed v2, but the phone's clean local row kept v1 because its
+        // LWW stamp sorted newer than the server's (upstream updatedAt is
+        // downstream of file writes). A CLEAN row owns no pending push work —
+        // the server's real content is authoritative whenever the contents
+        // differ (normalized: the server trims trailing newlines on write; the
+        // ZWSP spacer markers are CONTENT, never normalized away).
+        let conn = db();
+        let local = insert_local(&conn, &NewNote { title: "mine".into(), content: "v1".into(), category: "Home".into() }).unwrap();
+        mark_synced(&conn, &local.id, "2099-01-01T00:00:00.000Z").unwrap(); // newest-sorting stamp
+        let mut theirs = server_note(&local.id, "theirs", "2020-01-01T00:00:00.000Z"); // older-sorting stamp
+        theirs.content = Some("v2 with\n\nblank line\n".into());
+        assert!(
+            upsert_from_server(&conn, &theirs).unwrap(),
+            "content divergence must beat the stamp for a clean row"
+        );
+        let after = get(&conn, &local.id).unwrap().unwrap();
+        // stored content = the server's verbatim bytes (trailing trim is the
+        // server's own write artifact, applied at its END, not by the client)
+        assert_eq!(after.content, "v2 with\n\nblank line\n");
+        assert!(!after.dirty);
+    }
+
+    #[test]
+    fn trailing_trim_difference_does_not_churn_pulls() {
+        // Convergence guard: mark_synced-stamped rows whose pushed content only
+        // differs from the server copy by trailing newlines (the server trims
+        // them on every write) must stay skipped — no infinite pull churn.
+        let conn = db();
+        let local = insert_local(&conn, &NewNote { title: "t".into(), content: "body\n\n\u{200b}\n".into(), category: "Home".into() }).unwrap();
+        let stamp = "2026-02-02T00:00:00.000Z";
+        mark_synced(&conn, &local.id, stamp).unwrap();
+        let mut theirs = server_note(&local.id, "t", stamp);
+        theirs.content = Some("body\n\n\u{200b}".into()); // same content, server-trimmed
+        assert!(
+            !upsert_from_server(&conn, &theirs).unwrap(),
+            "trailing-trim-equal content must not re-apply"
+        );
+        let after = get(&conn, &local.id).unwrap().unwrap();
+        assert_eq!(after.content, "body\n\n\u{200b}\n"); // local copy untouched
+        assert!(!after.dirty);
+    }
+
+    #[test]
+    fn server_note_without_content_never_blanks_the_local_copy() {
+        // Defense: the catalog normally carries content, but an omitted field
+        // (None) must fall back to metadata-only merge — never unwrap_or_default
+        // the local content into "" (the pre-fix behavior would blank it).
+        let conn = db();
+        let local = insert_local(&conn, &NewNote { title: "t".into(), content: "precious".into(), category: "Home".into() }).unwrap();
+        mark_synced(&conn, &local.id, "2026-02-02T00:00:00.000Z").unwrap();
+        let mut theirs = server_note(&local.id, "renamed", "2099-01-01T00:00:00.000Z");
+        theirs.content = None;
+        assert!(
+            upsert_from_server(&conn, &theirs).unwrap(),
+            "metadata (title) changes still merge"
+        );
+        let after = get(&conn, &local.id).unwrap().unwrap();
+        assert_eq!(after.title, "renamed");
+        assert_eq!(after.content, "precious"); // content preserved
         assert!(!after.dirty);
     }
 
