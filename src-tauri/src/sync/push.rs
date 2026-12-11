@@ -677,27 +677,40 @@ async fn reorder_endpoint_replay(
                     "unresolved item op {list_id} (reorder payload missing a top-level row)"
                 ))
             })?;
-        let by_id = row.server_item_id.as_ref().filter(|sid| {
-            server_top
+        let by_id = match row.server_item_id.as_ref() {
+            // drift cross-check (review finding, reconcile identity law): a
+            // stamped stable id is trusted ONLY while the snapshot item holding
+            // that id still carries the row's text — a crossed/migrated stamp
+            // must NOT steer the endpoint at another item.
+            Some(sid) => server_top
                 .iter()
-                .any(|(other, _)| other.map(|o| o.as_str()) == Some(sid.as_str()))
-        });
-        let stable = match by_id {
-            Some(sid) => Some(sid.clone()),
-            None => server_top
-                .iter()
-                .find(|(_, text)| text.as_str() == row.text.as_str())
+                .find(|(other, _)| other.map(|o| o.as_str()) == Some(sid.as_str()))
+                .filter(|(_, text)| text.as_str() == row.text.as_str())
                 .and_then(|(sid, _)| sid.as_deref().map(|s| s.to_string())),
+            None => None,
+        };
+        // the id arm rejected/mismatched -> exact-text heal (also CORRECTS a
+        // crossed stamp for the future by adopting the text-resolved id)
+        let stable = match by_id {
+            Some(sid) => (Some(sid), false),
+            None => {
+                let text_hit = server_top
+                    .iter()
+                    .find(|(_, text)| text.as_str() == row.text.as_str())
+                    .and_then(|(sid, _)| sid.as_deref().map(|s| s.to_string()));
+                let via_text = text_hit.is_some();
+                (text_hit, via_text)
+            }
         };
         match stable {
-            Some(sid) => {
-                if row.server_item_id.is_none() {
+            (Some(sid), via_text) => {
+                if row.server_item_id.is_none() || via_text {
                     adopt.push((row.local_id.clone(), sid.clone()));
                 }
                 want.push(sid);
             }
             // locked default: unresolvable -> the rebuild fallback, atomically
-            None => return rebuild_replay(conn, client, list_id, payload).await,
+            (None, _) => return rebuild_replay(conn, client, list_id, payload).await,
         }
     }
     {
@@ -711,7 +724,10 @@ async fn reorder_endpoint_replay(
 
     let current: Vec<String> = server_top
         .iter()
-        .map(|(sid, _)| sid.as_deref().map(|s| s.to_string()).unwrap_or_default())
+        // id-less snapshot rows cannot be addressed by the endpoint: they are
+        // excluded from anchors/derivation (a desired row mapping to one is
+        // unresolvable and triggers the rebuild fallback — see `stable == None`)
+        .filter_map(|(sid, _)| sid.as_deref().map(|s| s.to_string()))
         .collect();
     let steps = reorder_steps(&current, &want)?;
     for (active, over, before) in steps {
@@ -1199,13 +1215,16 @@ mod tests {
         for p in ["1", "0"] {
             Mock::given(method("DELETE")).and(path(format!("/api/checklists/l1/items/{p}")))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+                .expect(1) // each path cascaded exactly once (review fence)
                 .mount(&s).await;
         }
         Mock::given(method("POST")).and(path("/api/checklists/l1/items"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(2) // the rebuild re-creates b, a — the cascade MUST run
             .mount(&s).await;
         Mock::given(method("PUT")).and(path("/api/checklists/l1/items/0/check"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(1)
             .mount(&s).await;
         // NO reorder PUT may fire on the fallback path
         Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
@@ -1346,7 +1365,8 @@ mod tests {
     async fn reorder_endpoint_extra_server_row_survives_trailing() {
         // server [alpha, ghost, beta, gamma]; desired [gamma, beta, alpha] fixes
         // only the prefix — the server-only row trails, is NEVER deleted
-        // (non-destructive upgrade over the wipe).
+        // (non-destructive upgrade over the wipe). Derivation: gamma BEFORE
+        // alpha, then beta AFTER alpha — bodies are body-asserted (review fence).
         let s = MockServer::start().await;
         let pre = serde_json::json!([
             {"id":"srv-a","index":0,"text":"alpha","completed":false},
@@ -1364,8 +1384,17 @@ mod tests {
         Mock::given(method("GET")).and(path("/api/checklists"))
             .respond_with(move |req: &_| ResponseTemplate::new(200).set_body_json(responder(req)))
             .mount(&s).await;
-        Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+        let step1 = Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "activeItemId": "srv-g", "overItemId": "srv-a", "position": "before", "isDropInto": false })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(1)
+            .mount(&s).await;
+        let step2 = Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "activeItemId": "srv-b", "overItemId": "srv-g", "position": "after", "isDropInto": false })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(1)
             .mount(&s).await;
         let no_delete = Mock::given(method("DELETE"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
@@ -1386,7 +1415,50 @@ mod tests {
         assert_eq!(stats.pushed, 1);
         assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
         s.verify().await; // the expect(0) DELETE proves the ghost survives
-        let _ = no_delete;
+        let _ = (step1, step2, no_delete);
+    }
+
+    #[tokio::test]
+    async fn reorder_crossed_stamp_heals_via_text_and_never_misfires() {
+        // review finding (drift cross-check): row 'alpha' carries a CROSSED
+        // server_item_id ('srv-b' — the snapshot item holding that id has text
+        // 'beta'). The id arm must REJECT it, the text arm must heal it to
+        // srv-a, and server order already matches the desired order — so ZERO
+        // reorder calls and a corrected stamp. Old code: bare-id mapping
+        // collided into a sentinel conflict.
+        let s = MockServer::start().await;
+        let same = serde_json::json!([
+            {"id":"srv-b","index":0,"text":"beta","completed":false},
+            {"id":"srv-a","index":1,"text":"alpha","completed":false}
+        ]);
+        let responder = reorder_index_responder(same.clone(), same);
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(move |req: &_| ResponseTemplate::new(200).set_body_json(responder(req)))
+            .mount(&s).await;
+        let no_reorder = Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute("INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','L','Home','simple','2024-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0)", []).unwrap();
+        let a = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "alpha".into(), status: None, priority: None, target_date: None }).unwrap();
+        let b = crate::db::items::insert_local(&conn, &crate::db::items::NewItem { checklist_id: "l1".into(), parent_local_id: None, text: "beta".into(), status: None, priority: None, target_date: None }).unwrap();
+        // crossed stamp on a, unstamped b; desired order [b, a] matches server
+        conn.execute("UPDATE checklist_items SET server_item_id='srv-b', server_path='1', position=0, dirty=0 WHERE local_id=?1", [&a.local_id]).unwrap();
+        conn.execute("UPDATE checklist_items SET server_path='0', position=1, dirty=0 WHERE local_id=?1", [&b.local_id]).unwrap();
+        outbox::enqueue(&conn, "reorder", "checklist_item", "l1",
+            &serde_json::json!({"checklist_id": "l1", "ordered_top_level_ids": [b.local_id, a.local_id]})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.pushed, 1);
+        assert_eq!(stats.conflicts, 0);
+        assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
+        s.verify().await;
+        let items = crate::db::items::list_for_checklist(&conn, "l1").unwrap();
+        // the crossed stamp is healed to the text-resolved id
+        assert_eq!(items[0].server_item_id.as_deref(), Some("srv-b"));
+        assert_eq!(items[1].server_item_id.as_deref(), Some("srv-a"));
+        let _ = no_reorder;
     }
 
     #[tokio::test]
@@ -1407,7 +1479,10 @@ mod tests {
             .respond_with(move |req: &_| ResponseTemplate::new(200).set_body_json(responder(req)))
             .mount(&s).await;
         Mock::given(method("PUT")).and(path("/api/checklists/l1/items/reorder"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "activeItemId": "srv-b", "overItemId": "srv-a", "position": "before", "isDropInto": false })))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true})))
+            .expect(1) // the derivation MUST emit the real move body (review fence)
             .mount(&s).await;
         let mut conn = db();
         conn.execute("INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','L','Home','simple','2024-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z',0)", []).unwrap();
@@ -1420,6 +1495,7 @@ mod tests {
         let client = JottyClient::new(&s.uri(), "ck").unwrap();
         let stats = push_pending(&mut conn, &client).await.unwrap();
         assert_eq!(stats.pushed, 1);
+        s.verify().await;
         assert_eq!(outbox::pending_count(&conn).unwrap(), 0);
         let items = crate::db::items::list_for_checklist(&conn, "l1").unwrap();
         assert_eq!(items[0].server_item_id.as_deref(), Some("srv-b"));

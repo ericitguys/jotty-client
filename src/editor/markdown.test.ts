@@ -418,7 +418,27 @@ describe('empty-paragraph preservation (field bug: spacer lines died on save + r
   });
 
   it('plain single-break markdown gains NO markers (existing notes stay byte-stable)', () => {
+    // arm coverage (review ruling): the marker-count test above pins the
+    // SAVE override alone; this test pins the no-marker state (both arms
+    // inert for plain markdown); the load arm alone is pinned by the
+    // reopen-shape tests.
     expect(convertHtmlToMarkdown('<p>A</p><p>B</p>')).not.toContain(ZWSP);
     expect(convertMarkdownToHtml('A\n\nB')).not.toContain(ZWSP);
+  });
+
+  it('deliberate ZWSP content is NOT stripped — only the exact emitted marker (review ruling)', () => {
+    // the save emits exactly one bare-ZWSP line per blank paragraph; a ZWSP
+    // line the user AUTHORED with extra content keeps its content verbatim
+    const marker = convertMarkdownToHtml('&#x200b;\n\nnext');
+    expect((marker.match(/<p><\/p>/g) ?? []).length).toBe(1); // bare marker -> true empty
+    const spaced = convertMarkdownToHtml('&#x200b; \n\nnext');
+    // CommonMark eats the trailing ASCII space on the line -> this is
+    // marker-equivalent (the save never emits a marker with trailing spaces)
+    expect((spaced.match(/<p><\/p>/g) ?? []).length).toBe(1);
+    const hardBreak = convertMarkdownToHtml('&#x200b;  \nbreak-after\n\nnext');
+    // a REAL hard break: the marker line is followed by more content in the
+    // SAME paragraph -> [text, br, text] — never a spacer, never stripped
+    expect(hardBreak).toContain('<br');
+    expect(hardBreak).not.toContain('<p></p>');
   });
 });

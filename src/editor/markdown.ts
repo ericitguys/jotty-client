@@ -476,21 +476,28 @@ const tiptapShapedTaskLists = () => (tree: HastNode): void => {
 
 /**
  * Load-side counterpart of the save-side blank marker (FIELD BUG 2026-12-11):
- * a markdown line that is ONLY zero-width spaces (+ ASCII whitespace/softbreak
- * text nodes) is a save-side SPACER marker — hand the editor a TRUE empty
- * paragraph (`<p></p>`, children dropped) so the doc matches what the user
- * originally typed (no invisible char rides along in selects/copies). True
- * empty paragraphs re-markerize symmetrically on the next save. Inline ZWSP
- * (mixed into a paragraph with real text) is left untouched.
+ * a markdown paragraph whose ENTIRE content is one bare U+200B text node is a
+ * save-side SPACER marker — hand the editor a TRUE empty paragraph
+ * (`<p></p>`, children dropped) so the doc matches what the user originally
+ * typed (no invisible char rides along in selects/copies). True empty
+ * paragraphs re-markerize symmetrically on the next save. Everything else is
+ * deliberately preserved as-content (review ruling): a paragraph carrying a
+ * ZWSP plus ANY element child (<br>, spans — e.g. the `&#x200b;  ` hard-break
+ * edge), a soft-joined multi-ZWSP line, or trailing whitespace is NOT a
+ * marker and survives verbatim — deliberate invisible user content is never
+ * discarded; the save emits exactly `'\u200b\n\n'` per blank paragraph, so
+ * the marker shape is exactly one bare-ZWSP text node.
  */
 const blankSpacerParagraphs = () => (tree: HastNode): void => {
   const walk = (node: HastNode): void => {
     for (const child of node.children ?? []) walk(child);
-    if (!isElement(node, 'p') || (node.children ?? []).length === 0) return;
-    const text = (node.children ?? [])
-      .map((child) => (child.type === 'text' ? String(child.value ?? '') : ''))
-      .join('');
-    if (text.length > 0 && text.includes('\u200b') && /^[\u200b\s]*$/.test(text)) {
+    if (!isElement(node, 'p')) return;
+    const children = node.children ?? [];
+    if (
+      children.length === 1
+      && children[0].type === 'text'
+      && String(children[0].value ?? '') === '\u200b'
+    ) {
       node.children = [];
     }
   };
