@@ -169,7 +169,7 @@ input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-so
 input::placeholder { color: var(--muted); }
 
 /* ---------- shell ---------- */
-#app { display: grid; grid-template-columns: 240px 1fr; height: 100vh; background: var(--bg); }
+#app { display: grid; grid-template-columns: 300px 1fr; height: 100vh; background: var(--bg); }
 #app > p { grid-column: 1 / -1; place-self: center; color: var(--muted); font-size: 15px; }
 #app > main {
   display: grid;
@@ -219,14 +219,21 @@ input::placeholder { color: var(--muted); }
 .new-btn svg { margin-right: 4px; }
 .new-btn:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
 
-/* ---------- sidebar ---------- */
+/* ---------- sidebar ----------
+   300px rail (2026-12-11 UX ask): the cramped 240px column was narrower than
+   the section-toggle buttons' natural width, so the scroll region grew a
+   horizontal bar; visible scrollbar chrome is hidden on BOTH engine families
+   (Chromium-family webviews need the ::-webkit-scrollbar pseudo, WebKitGTK
+   takes scrollbar-width) while overflow-y stays for wheel scrolling. */
 #sidebar {
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border-soft);
   padding: 14px 10px 12px;
   overflow-y: auto;
+  scrollbar-width: none;
 }
+#sidebar::-webkit-scrollbar { display: none; }
 #sidebar .brand {
   display: flex;
   align-items: center;

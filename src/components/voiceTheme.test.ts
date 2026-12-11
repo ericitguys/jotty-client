@@ -165,3 +165,36 @@ describe('tier B motion tokens (task 1)', () => {
     expect(s).toContain('[data-reduce-motion="true"]');
   });
 });
+
+describe('sidebar desktop rail (2026-12-11 UX ask): roomier width + no visible scrollbar', () => {
+  // Line-anchored lookup on a COMMENT-STRIPPED copy (task-5 pattern): a bare
+  // indexOf('#sidebar') aliases the `/* sidebar */` banner before the rule.
+  const cssAnchored = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rule = (sel: string) => {
+    const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{`).exec(cssAnchored);
+    expect(m, `${sel} exists`).not.toBeNull();
+    const braces = cssAnchored.indexOf('{', m!.index);
+    return cssAnchored.slice(braces + 1, cssAnchored.indexOf('}', braces));
+  };
+
+  it('the desktop shell widens the sidebar column to 300px (was 240px)', () => {
+    expect(rule('#app')).toContain('grid-template-columns: 300px 1fr');
+    // regression literal: the cramped 240px rail is what produced the overflow bars
+    expect(rule('#app')).not.toContain('240px');
+  });
+
+  it('the phone drawer still owns its own single column + off-canvas width', () => {
+    const media = cssAnchored.slice(cssAnchored.indexOf('@media (max-width: 700px)'));
+    expect(media).toContain('#app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; height: 100dvh; }');
+    expect(media).toContain('width: min(78vw, 320px)');
+  });
+
+  it('the sidebar hides scrollbar chrome but KEEPS overflow-y (wheel scroll still works)', () => {
+    const sb = rule('#sidebar');
+    expect(sb).toContain('overflow-y: auto');
+    expect(sb).toContain('scrollbar-width: none');
+    // Chromium-family webviews (WebView2/Android) need the vendor pseudo too
+    expect(rule('#sidebar::-webkit-scrollbar')).toContain('display: none');
+  });
+});
