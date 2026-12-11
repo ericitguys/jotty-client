@@ -1,11 +1,12 @@
 use crate::db::{checklists, items, notes, outbox};
-use crate::error::AppResult;
-use crate::jotty::client::JottyClient;
+use crate::error::{AppError, AppResult};
+use crate::jotty::client::{InventoryCompleteness, JottyClient};
 use crate::jotty::models::{KanbanBoard, ServerKanbanItem, ServerChecklist, ServerNote};
 use chrono::Utc;
 use rusqlite::Connection;
+use std::collections::HashMap;
 
-#[derive(Debug, Default, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct PullStats {
     pub notes_applied: usize,
     pub lists_applied: usize,
@@ -13,55 +14,137 @@ pub struct PullStats {
     // T3: per-board enrichment failures (fetch/parse/merge) — the pull NEVER
     // aborts on them; counts ride the sync report (camelCase mirror rides T5).
     pub enrichment_errors: usize,
+    // L4: true only when both catalogs were provably complete this cycle.
+    pub catalog_complete: bool,
+    pub incomplete_reason: Option<String>,
+}
+
+impl Default for PullStats {
+    fn default() -> Self {
+        Self {
+            notes_applied: 0,
+            lists_applied: 0,
+            tombstones: 0,
+            enrichment_errors: 0,
+            catalog_complete: true,
+            incomplete_reason: None,
+        }
+    }
+}
+
+/// L4 tombstone gating: we may only delete clean local rows that were absent
+/// from the server inventory when we PROVED the inventory was complete.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PullCompleteness {
+    Complete,
+    Incomplete(String),
+}
+
+impl PullCompleteness {
+    fn and(self, other: PullCompleteness) -> PullCompleteness {
+        match (self, other) {
+            (PullCompleteness::Complete, PullCompleteness::Complete) => PullCompleteness::Complete,
+            (PullCompleteness::Complete, PullCompleteness::Incomplete(r)) => PullCompleteness::Incomplete(r),
+            (PullCompleteness::Incomplete(r), PullCompleteness::Complete) => PullCompleteness::Incomplete(r),
+            (PullCompleteness::Incomplete(r1), PullCompleteness::Incomplete(r2)) => {
+                PullCompleteness::Incomplete(format!("{r1}; {r2}"))
+            }
+        }
+    }
+}
+
+impl From<InventoryCompleteness> for PullCompleteness {
+    fn from(c: InventoryCompleteness) -> Self {
+        match c {
+            InventoryCompleteness::Complete => PullCompleteness::Complete,
+            InventoryCompleteness::Incomplete(Some(r)) => PullCompleteness::Incomplete(r),
+            InventoryCompleteness::Incomplete(None) => PullCompleteness::Incomplete("inventory incomplete".into()),
+        }
+    }
 }
 
 pub async fn pull_all(conn: &mut Connection, client: &JottyClient) -> AppResult<PullStats> {
-    // NB: `?` propagation, NOT unwrap_or_default — a failed catalog fetch must ABORT the
-    // pull before the tombstone pass. Tombstoning against an empty/failing snapshot would
-    // mass-delete every clean local entity on a transient network error (proven in the
-    // Task 10 pre-dispatch scan; ruling in ledger).
-    let server_notes = client.get_notes().await?;
-    let server_lists = client.get_checklists().await?;
+    // L4: walk paginated catalogs with a completeness proof. Do NOT abort early
+    // on a fetch error — fetch both catalogs, merge what is present, skip the
+    // tombstone pass, and return an incomplete pull. Total first-page failures
+    // are propagated AFTER recording completeness so sync still reports a pull
+    // failure while avoiding a mass tombstone.
+    let notes_result = client.get_notes_inventory().await;
+    let lists_result = client.get_checklists_inventory().await;
+
+    let notes_inv = notes_result.as_ref().map(|i| (i.items.clone(), PullCompleteness::from(i.completeness.clone()))).ok();
+    let lists_inv = lists_result.as_ref().map(|i| (i.items.clone(), PullCompleteness::from(i.completeness.clone()))).ok();
+
     let mut stats = PullStats::default();
+    let mut overall = PullCompleteness::Complete;
+    let mut first_error: Option<String> = None;
 
+    // merge present rows from each catalog we managed to read
     {
         let tx = conn.transaction()?;
-        for n in &server_notes {
-            if notes::upsert_from_server(&tx, n)? {
-                stats.notes_applied += 1;
+        if let Some((ref items, ref completeness)) = notes_inv {
+            overall = overall.and(completeness.clone());
+            for n in items {
+                if notes::upsert_from_server(&tx, n)? {
+                    stats.notes_applied += 1;
+                }
             }
         }
-        for c in &server_lists {
-            if checklists::upsert_list_from_server(&tx, c)? {
-                stats.lists_applied += 1;
+        if let Some((ref items, ref completeness)) = lists_inv {
+            overall = overall.and(completeness.clone());
+            for c in items {
+                if checklists::upsert_list_from_server(&tx, c)? {
+                    stats.lists_applied += 1;
+                }
             }
         }
         tx.commit()?;
     }
 
-    // tombstones
-    let mut tombstones = 0usize;
-    {
-        let tx = conn.transaction()?;
-        let present_notes: std::collections::HashSet<&str> = server_notes.iter().map(|n| n.id.as_str()).collect();
-        for n in notes::list(&tx, true)? {
-            if n.dirty || n.deleted_at.is_some() { continue; }
-            if !present_notes.contains(n.id.as_str()) && !outbox::has_pending_for(&tx, "note", &n.id)? {
-                notes::tombstone(&tx, &n.id)?;
-                tombstones += 1;
+    // L4 tombstone gating: only wipe absent rows when both catalogs complete.
+    match overall {
+        PullCompleteness::Complete => {
+            let mut tombstones = 0usize;
+            let server_notes: Vec<ServerNote> = notes_inv.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
+            let server_lists: Vec<ServerChecklist> = lists_inv.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
+            {
+                let tx = conn.transaction()?;
+                let present_notes: std::collections::HashSet<&str> = server_notes.iter().map(|n| n.id.as_str()).collect();
+                for n in notes::list(&tx, true)? {
+                    if n.dirty || n.deleted_at.is_some() { continue; }
+                    if !present_notes.contains(n.id.as_str()) && !outbox::has_pending_for(&tx, "note", &n.id)? {
+                        notes::tombstone(&tx, &n.id)?;
+                        tombstones += 1;
+                    }
+                }
+                let present_lists: std::collections::HashSet<&str> = server_lists.iter().map(|c| c.id.as_str()).collect();
+                for c in checklists::list_checklists(&tx, true)? {
+                    if c.dirty || c.deleted_at.is_some() { continue; }
+                    if !present_lists.contains(c.id.as_str()) && !outbox::has_pending_for(&tx, "checklist", &c.id)? {
+                        checklists::tombstone(&tx, &c.id)?;
+                        tombstones += 1;
+                    }
+                }
+                tx.commit()?;
             }
+            stats.tombstones = tombstones;
+            record_inventory_completeness(conn, true, None)?;
         }
-        let present_lists: std::collections::HashSet<&str> = server_lists.iter().map(|c| c.id.as_str()).collect();
-        for c in checklists::list_checklists(&tx, true)? {
-            if c.dirty || c.deleted_at.is_some() { continue; }
-            if !present_lists.contains(c.id.as_str()) && !outbox::has_pending_for(&tx, "checklist", &c.id)? {
-                checklists::tombstone(&tx, &c.id)?;
-                tombstones += 1;
-            }
+        PullCompleteness::Incomplete(ref reason) => {
+            stats.catalog_complete = false;
+            stats.incomplete_reason = Some(reason.clone());
+            record_inventory_completeness(conn, false, Some(reason))?;
         }
-        tx.commit()?;
     }
-    stats.tombstones = tombstones;
+
+    // If either catalog fetch failed outright, surface it as a pull failure
+    // AFTER merging the other catalog and after skipping tombstones.
+    if let Err(e) = notes_result {
+        first_error = Some(e.to_string());
+    }
+    if let Err(e) = lists_result {
+        first_error = Some(format!("{}", e));
+    }
 
     // T3 kanban reminder enrichment: AFTER the tombstone tx, BEFORE the
     // last_sync_at write. Per-board failures (fetch/parse/merge) accumulate
@@ -88,7 +171,200 @@ pub async fn pull_all(conn: &mut Connection, client: &JottyClient) -> AppResult<
         [Utc::now().to_rfc3339()],
     )?;
 
+    if let Some(err) = first_error {
+        return Err(AppError::Other(err));
+    }
+
     Ok(stats)
+}
+
+fn record_inventory_completeness(conn: &Connection, complete: bool, reason: Option<&str>) -> AppResult<()> {
+    let value = if complete { "1" } else { "0" };
+    conn.execute(
+        "INSERT INTO sync_state(key, value) VALUES ('inventory_complete', ?1)
+         ON CONFLICT(key) DO UPDATE SET value=?1",
+        [value],
+    )?;
+    if let Some(r) = reason {
+        conn.execute(
+            "INSERT INTO sync_state(key, value) VALUES ('inventory_incomplete_reason', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=?1",
+            [r],
+        )?;
+    } else {
+        conn.execute("DELETE FROM sync_state WHERE key='inventory_incomplete_reason'", [])?;
+    }
+    Ok(())
+}
+
+/// L4 full-inventory audit sweep. Compares server-side id sets and coarse
+/// fingerprints to local rows; heals clean divergences and surfaces dirty
+/// divergences into the conflict mechanism.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct AuditStats {
+    pub notes_healed: usize,
+    pub lists_healed: usize,
+    pub notes_conflicted: usize,
+    pub lists_conflicted: usize,
+    pub notes_imported: usize,
+    pub lists_imported: usize,
+    pub notes_tombstoned: usize,
+    pub lists_tombstoned: usize,
+}
+
+pub async fn full_inventory_audit(conn: &mut Connection, client: &JottyClient) -> AppResult<AuditStats> {
+    let notes_inv = client.get_notes_inventory().await?;
+    let lists_inv = client.get_checklists_inventory().await?;
+
+    if !matches!(notes_inv.completeness, InventoryCompleteness::Complete)
+        || !matches!(lists_inv.completeness, InventoryCompleteness::Complete)
+    {
+        return Err(AppError::Other("audit refuses to run against an incomplete server inventory".into()));
+    }
+
+    let notes_by_id: HashMap<&str, &ServerNote> = notes_inv.items.iter().map(|n| (n.id.as_str(), n)).collect();
+    let lists_by_id: HashMap<&str, &ServerChecklist> = lists_inv.items.iter().map(|c| (c.id.as_str(), c)).collect();
+
+    let mut stats = AuditStats::default();
+
+    // ---- notes ----
+    {
+        let tx = conn.transaction()?;
+        let local_notes = notes::list(&tx, false)?;
+
+        for (id, srv) in &notes_by_id {
+            match notes::get(&tx, id)? {
+                None => {
+                    notes::upsert_from_server(&tx, srv)?;
+                    stats.notes_imported += 1;
+                }
+                Some(row) if row.deleted_at.is_some() => {
+                    notes::adopt_server(&tx, srv)?;
+                    stats.notes_healed += 1;
+                }
+                Some(row) => {
+                    if note_fingerprint(&row) != server_note_fingerprint(srv) {
+                        if row.dirty {
+                            surface_conflict(&tx, "note", id, serde_json::json!({
+                                "id": row.id,
+                                "title": row.title,
+                                "content": row.content,
+                                "category": row.category,
+                            }), "audit: server fingerprint diverged while local edits pending")?;
+                            stats.notes_conflicted += 1;
+                        } else {
+                            notes::adopt_server(&tx, srv)?;
+                            stats.notes_healed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for n in local_notes {
+            if n.deleted_at.is_some() { continue; }
+            if notes_by_id.contains_key(n.id.as_str()) { continue; }
+            if outbox::has_pending_for(&tx, "note", &n.id)? { continue; }
+            if n.dirty {
+                surface_conflict(&tx, "note", &n.id, serde_json::json!({
+                    "id": n.id,
+                    "title": n.title,
+                    "content": n.content,
+                    "category": n.category,
+                }), "audit: server copy vanished while local edits pending")?;
+                stats.notes_conflicted += 1;
+            } else {
+                notes::tombstone(&tx, &n.id)?;
+                stats.notes_tombstoned += 1;
+            }
+        }
+
+        tx.commit()?;
+    }
+
+    // ---- checklists ----
+    {
+        let tx = conn.transaction()?;
+        let local_lists = checklists::list_checklists(&tx, false)?;
+
+        for (id, srv) in &lists_by_id {
+            match checklists::get_checklist(&tx, id)? {
+                None => {
+                    checklists::upsert_list_from_server(&tx, srv)?;
+                    stats.lists_imported += 1;
+                }
+                Some(row) if row.deleted_at.is_some() => {
+                    checklists::adopt_server(&tx, srv)?;
+                    stats.lists_healed += 1;
+                }
+                Some(row) => {
+                    if checklist_fingerprint(&row) != server_checklist_fingerprint(srv) {
+                        if row.dirty {
+                            surface_conflict(&tx, "checklist", id, serde_json::json!({
+                                "id": row.id,
+                                "title": row.title,
+                                "category": row.category,
+                            }), "audit: server fingerprint diverged while local edits pending")?;
+                            stats.lists_conflicted += 1;
+                        } else {
+                            checklists::adopt_server(&tx, srv)?;
+                            stats.lists_healed += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for c in local_lists {
+            if c.deleted_at.is_some() { continue; }
+            if lists_by_id.contains_key(c.id.as_str()) { continue; }
+            if outbox::has_pending_for(&tx, "checklist", &c.id)? { continue; }
+            if c.dirty {
+                surface_conflict(&tx, "checklist", &c.id, serde_json::json!({
+                    "id": c.id,
+                    "title": c.title,
+                    "category": c.category,
+                }), "audit: server copy vanished while local edits pending")?;
+                stats.lists_conflicted += 1;
+            } else {
+                checklists::tombstone(&tx, &c.id)?;
+                stats.lists_tombstoned += 1;
+            }
+        }
+
+        tx.commit()?;
+    }
+
+    Ok(stats)
+}
+
+fn note_fingerprint(n: &notes::NoteRow) -> String {
+    format!("{}|{}", n.title.trim(), n.updated_at.as_deref().unwrap_or(""))
+}
+
+fn server_note_fingerprint(n: &ServerNote) -> String {
+    format!("{}|{}", n.title.trim(), n.updated_at)
+}
+
+fn checklist_fingerprint(c: &checklists::ChecklistRow) -> String {
+    format!("{}|{}", c.title.trim(), c.updated_at.as_deref().unwrap_or(""))
+}
+
+fn server_checklist_fingerprint(c: &ServerChecklist) -> String {
+    format!("{}|{}", c.title.trim(), c.updated_at)
+}
+
+fn surface_conflict(
+    conn: &Connection,
+    entity: &str,
+    entity_id: &str,
+    payload: serde_json::Value,
+    reason: &str,
+) -> AppResult<()> {
+    outbox::enqueue(conn, "audit_conflict", entity, entity_id, &payload)?;
+    let seq = conn.last_insert_rowid();
+    outbox::mark_conflict(conn, seq, reason)?;
+    Ok(())
 }
 
 /// DFS index paths for kanban board items ("0", "0.1" — the same dot-notation
@@ -753,6 +1029,150 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(row.recurrence.as_deref().expect("kanban mirror must store the server recurrence echo")).unwrap();
         assert_eq!(v["rrule"], "FREQ=DAILY;INTERVAL=1");
         assert_eq!(v["serverNextDue"], "2026-10-02T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn pagination_walk_merges_all_pages_and_does_not_tombstone_page_2_rows() {
+        let s = MockServer::start().await;
+        let page_size = 2;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(move |req: &wiremock::Request| {
+                let q = req.url.query_pairs().collect::<std::collections::HashMap<_,_>>();
+                let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+                let notes = vec![
+                    note_json("n1", "A", "2026-01-01T00:00:00.000Z"),
+                    note_json("n2", "B", "2026-01-01T00:00:00.000Z"),
+                    note_json("n3", "C", "2026-01-01T00:00:00.000Z"),
+                ];
+                let page = notes.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "notes": page, "total": 3 }))
+            })
+            .mount(&s).await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"checklists": [], "total": 0})))
+            .mount(&s).await;
+
+        let mut conn = db();
+        // a local clean note that only appears on page 2 must survive
+        let local_n3 = notes::insert_local(
+            &conn, &notes::NewNote { title: "C".into(), content: "local".into(), category: "Home".into() }
+        ).unwrap();
+        conn.execute("UPDATE notes SET id='n3', dirty=0, deleted_at=NULL, updated_at='2026-01-01T00:00:00.000Z' WHERE id=?1", [&local_n3.id]).unwrap();
+
+        let mut client = JottyClient::new(&s.uri(), "ck").unwrap();
+        client.set_catalog_page_size(page_size);
+        let stats = pull_all(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.notes_applied, 3, "all pages must merge");
+        assert_eq!(stats.tombstones, 0, "a row on a later page must not be tombstoned");
+        let n = notes::get(&conn, "n3").unwrap().unwrap();
+        assert!(n.deleted_at.is_none(), "page-2 note must remain alive");
+        assert!(!n.dirty);
+    }
+
+    #[tokio::test]
+    async fn incomplete_inventory_never_tombstones() {
+        let s = MockServer::start().await;
+        let page_size = 2;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(move |req: &wiremock::Request| {
+                let q = req.url.query_pairs().collect::<std::collections::HashMap<_,_>>();
+                let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+                if offset == 0 {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        // Two rows with the same id make the first page "full" (==limit)
+                        // while dedupe leaves only one real row, forcing the walker
+                        // to request page 2, which then errors.
+                        "notes": [
+                            note_json("n1", "A", "2026-01-01T00:00:00.000Z"),
+                            note_json("n1", "A", "2026-01-01T00:00:00.000Z"),
+                        ],
+                        "total": 2
+                    }))
+                } else {
+                    ResponseTemplate::new(500).set_body_string("mid-catalog failure")
+                }
+            })
+            .mount(&s).await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"checklists": [], "total": 0})))
+            .mount(&s).await;
+
+        let mut conn = db();
+        let local_n2 = notes::insert_local(
+            &conn, &notes::NewNote { title: "B".into(), content: "b".into(), category: "Home".into() }
+        ).unwrap();
+        conn.execute("UPDATE notes SET id='n2', dirty=0, deleted_at=NULL WHERE id=?1", [&local_n2.id]).unwrap();
+
+        let mut client = JottyClient::new(&s.uri(), "ck").unwrap();
+        client.set_catalog_page_size(page_size);
+        let stats = pull_all(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.notes_applied, 1, "present rows still merge");
+        assert_eq!(stats.tombstones, 0, "incomplete inventory must not tombstone");
+        assert!(!stats.catalog_complete, "catalog_complete must be false");
+        let n = notes::get(&conn, "n2").unwrap().unwrap();
+        assert!(n.deleted_at.is_none(), "absent row must survive incomplete pull");
+    }
+
+    #[tokio::test]
+    async fn audit_sweep_heals_clean_and_conflicts_dirty() {
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [
+                    note_json("n1", "ServerTitle", "2026-02-01T00:00:00.000Z"),
+                    note_json("n3", "Imported", "2026-01-01T00:00:00.000Z"),
+                ],
+                "total": 2
+            })))
+            .mount(&s).await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"checklists": [], "total": 0})))
+            .mount(&s).await;
+
+        let mut conn = db();
+        // clean local note whose server twin moved -> healed
+        let clean = notes::insert_local(
+            &conn, &notes::NewNote { title: "LocalTitle".into(), content: "c".into(), category: "Home".into() }
+        ).unwrap();
+        conn.execute("UPDATE notes SET id='n1', dirty=0, updated_at='2026-01-01T00:00:00.000Z' WHERE id=?1", [&clean.id]).unwrap();
+
+        // dirty local note whose server twin vanished -> conflict
+        let dirty = notes::insert_local(
+            &conn, &notes::NewNote { title: "Dirty".into(), content: "d".into(), category: "Home".into() }
+        ).unwrap();
+        conn.execute("UPDATE notes SET id='n2', dirty=1, updated_at='2026-01-01T00:00:00.000Z' WHERE id=?1", [&dirty.id]).unwrap();
+
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = full_inventory_audit(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.notes_healed, 1, "clean fingerprint drift must be healed");
+        assert_eq!(stats.notes_conflicted, 1, "dirty missing-server twin must surface conflict");
+        assert_eq!(stats.notes_imported, 1, "server-only note must be imported");
+
+        let n1 = notes::get(&conn, "n1").unwrap().unwrap();
+        assert_eq!(n1.title, "ServerTitle", "clean note must be healed to server title");
+
+        let n2 = notes::get(&conn, "n2").unwrap().unwrap();
+        assert!(n2.dirty, "conflicted dirty note stays dirty");
+        let conflict_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM outbox WHERE state='conflict' AND entity='note' AND entity_id='n2'", [], |r| r.get(0)).unwrap();
+        assert_eq!(conflict_count, 1, "conflict row must exist");
+    }
+
+    #[test]
+    fn audit_fingerprints_match_on_same_title_and_updated_at() {
+        let n = notes::NoteRow {
+            id: "n".into(), title: "  Title ".into(), content: "c".into(), category: "Home".into(),
+            created_at: None, updated_at: Some("2026-01-01T00:00:00.000Z".into()),
+            deleted_at: None, dirty: false, audio_path: None, audio_duration_secs: None,
+        };
+        let srv = ServerNote {
+            id: "n".into(), title: "Title".into(), content: Some("c".into()), category: "Home".into(),
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            updated_at: "2026-01-01T00:00:00.000Z".into(),
+            owner: None,
+        };
+        assert_eq!(note_fingerprint(&n), server_note_fingerprint(&srv));
     }
 
     #[tokio::test]

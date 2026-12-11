@@ -17,6 +17,22 @@ pub struct JottyClient {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
+    catalog_page_size: usize,
+}
+
+/// Whether a paginated catalog walk proved it fetched the whole inventory.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InventoryCompleteness {
+    Complete,
+    Incomplete(Option<String>),
+}
+
+/// Result of a paginated catalog read: the merged rows plus a completeness proof.
+#[derive(Debug, Clone)]
+pub struct Inventory<T> {
+    pub items: Vec<T>,
+    pub completeness: InventoryCompleteness,
+    pub total: Option<i64>,
 }
 
 /// Instance branding resolved from /api/manifest (v0.9.0).
@@ -93,7 +109,13 @@ impl JottyClient {
                 .map_err(|e| AppError::InvalidConfig(format!("http client: {e}")))?,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
+            catalog_page_size: 100,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_catalog_page_size(&mut self, n: usize) {
+        self.catalog_page_size = n.max(1);
     }
 
     fn url(&self, path: &str) -> String {
@@ -118,17 +140,93 @@ impl JottyClient {
     }
 
     pub async fn get_notes(&self) -> AppResult<Vec<ServerNote>> {
-        // (pre-ruled) `.into()` from Value is E0277 — From<Value> for Vec<T> doesn't exist.
-        let v = self.api_get::<serde_json::Value>("/api/notes").await?;
-        Ok(serde_json::from_value(v["notes"].clone())
-            .map_err(|e| AppError::Other(format!("parse /api/notes: {e}")))?)
+        Ok(self.get_notes_inventory().await?.items)
+    }
+
+    /// Paginated, completeness-aware inventory read.
+    pub(crate) async fn get_notes_inventory(&self) -> AppResult<Inventory<ServerNote>> {
+        self.get_catalog_inventory("/api/notes", "notes").await
     }
 
     pub async fn get_checklists(&self) -> AppResult<Vec<ServerChecklist>> {
-        // (pre-ruled) same repair as get_notes — `.into()` from Value is E0277.
-        let v = self.api_get::<serde_json::Value>("/api/checklists").await?;
-        Ok(serde_json::from_value(v["checklists"].clone())
-            .map_err(|e| AppError::Other(format!("parse /api/checklists: {e}")))?)
+        Ok(self.get_checklists_inventory().await?.items)
+    }
+
+    /// Paginated, completeness-aware inventory read.
+    pub(crate) async fn get_checklists_inventory(&self) -> AppResult<Inventory<ServerChecklist>> {
+        self.get_catalog_inventory("/api/checklists", "checklists").await
+    }
+
+    /// Walk a limit/offset-paginated catalog endpoint until we prove we have the
+    /// full inventory (short final page, or cumulative count reaches the server's
+    /// `total`), or until progress stalls (server ignores offset/pagination),
+    /// returning what we safely gathered.
+    async fn get_catalog_inventory<T>(&self, path: &str, key: &str) -> AppResult<Inventory<T>>
+    where
+        T: serde::de::DeserializeOwned + serde::Serialize,
+    {
+        let mut items: Vec<T> = Vec::new();
+        let mut offset = 0usize;
+        let limit = self.catalog_page_size;
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut total: Option<i64> = None;
+
+        loop {
+            let page_path = format!("{path}?limit={limit}&offset={offset}");
+            let v = match self.api_get::<serde_json::Value>(&page_path).await {
+                Ok(v) => v,
+                Err(e) => {
+                    // First-page failure is a real catalog fetch failure; later-page
+                    // failures leave us with a partial, known-incomplete snapshot.
+                    if offset == 0 {
+                        return Err(e);
+                    }
+                    return Ok(Inventory {
+                        items,
+                        completeness: InventoryCompleteness::Incomplete(Some(e.to_string())),
+                        total,
+                    });
+                }
+            };
+            if total.is_none() {
+                total = v["total"].as_i64();
+            }
+            let page: Vec<T> = serde_json::from_value(v[key].clone())
+                .map_err(|e| AppError::Other(format!("parse {path}: {e}")))?;
+            let page_len = page.len();
+            let mut new = 0usize;
+            for it in page {
+                let id = serde_json::to_value(&it)
+                    .ok()
+                    .and_then(|val| val["id"].as_str().map(|s| s.to_string()));
+                if let Some(ref id) = id {
+                    if !seen.insert(id.clone()) { continue; }
+                }
+                items.push(it);
+                new += 1;
+            }
+            // Short page = the server ran out of rows.
+            if page_len < limit {
+                return Ok(Inventory { items, completeness: InventoryCompleteness::Complete, total });
+            }
+            // Cumulative count reached the advertised total.
+            if let Some(t) = total {
+                if items.len() >= t as usize {
+                    return Ok(Inventory { items, completeness: InventoryCompleteness::Complete, total });
+                }
+            }
+            // No new rows on a full page means the server is ignoring offset
+            // (or we are already complete and `total` was absent). Either way we
+            // cannot prove there is more.
+            if new == 0 {
+                return Ok(Inventory {
+                    items,
+                    completeness: InventoryCompleteness::Incomplete(Some(format!("{path} pagination stalled at offset {offset}"))),
+                    total,
+                });
+            }
+            offset += limit;
+        }
     }
 
     pub async fn get_categories(&self) -> AppResult<Categories> {
@@ -1307,6 +1405,81 @@ mod tests {
         assert!(matches!(c.add_board_status("b1", "col-z", "L", None, 1, None).await.unwrap_err(), AppError::Api { status: 500, .. }));
         assert!(matches!(c.update_board_status("b1", "col-z", &patch).await.unwrap_err(), AppError::Api { status: 500, .. }));
         assert!(matches!(c.delete_board_status("b1", "col-z").await.unwrap_err(), AppError::Api { status: 500, .. }));
+    }
+
+    #[tokio::test]
+    async fn get_notes_inventory_walks_pages_and_proves_completeness() {
+        let s = server().await;
+        let page_size = 2;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(move |req: &wiremock::Request| {
+                let q = req.url.query_pairs().collect::<std::collections::HashMap<_,_>>();
+                let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+                let notes = vec![
+                    serde_json::json!({"id":"n1","title":"A","category":"Home","content":"a","createdAt":"2024-01-01T00:00:00.000Z","updatedAt":"2024-01-01T00:00:00.000Z"}),
+                    serde_json::json!({"id":"n2","title":"B","category":"Home","content":"b","createdAt":"2024-01-01T00:00:00.000Z","updatedAt":"2024-01-01T00:00:00.000Z"}),
+                    serde_json::json!({"id":"n3","title":"C","category":"Home","content":"c","createdAt":"2024-01-01T00:00:00.000Z","updatedAt":"2024-01-01T00:00:00.000Z"}),
+                ];
+                let total = notes.len();
+                let page = notes.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"notes": page, "total": total}))
+            })
+            .mount(&s).await;
+        let mut c = JottyClient::new(&s.uri(), "ck").unwrap();
+        c.set_catalog_page_size(page_size);
+        let inv = c.get_notes_inventory().await.unwrap();
+        assert_eq!(inv.items.len(), 3);
+        assert!(matches!(inv.completeness, InventoryCompleteness::Complete));
+        assert_eq!(inv.total, Some(3));
+    }
+
+    #[tokio::test]
+    async fn get_notes_inventory_detects_truncation_when_server_ignores_offset() {
+        let s = server().await;
+        let page_size = 2;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(move |_req: &_| {
+                // server always returns the first two rows and claims 4 exist
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "notes": [
+                        {"id":"n1","title":"A","category":"Home","content":"a","createdAt":"2024-01-01T00:00:00.000Z","updatedAt":"2024-01-01T00:00:00.000Z"},
+                        {"id":"n2","title":"B","category":"Home","content":"b","createdAt":"2024-01-01T00:00:00.000Z","updatedAt":"2024-01-01T00:00:00.000Z"},
+                    ],
+                    "total": 4
+                }))
+            })
+            .mount(&s).await;
+        let mut c = JottyClient::new(&s.uri(), "ck").unwrap();
+        c.set_catalog_page_size(page_size);
+        let inv = c.get_notes_inventory().await.unwrap();
+        assert_eq!(inv.items.len(), 2);
+        assert!(matches!(inv.completeness, InventoryCompleteness::Incomplete(_)));
+    }
+
+    #[tokio::test]
+    async fn get_checklists_inventory_walks_pages_and_proves_completeness() {
+        let s = server().await;
+        let page_size = 1;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(move |req: &wiremock::Request| {
+                let q = req.url.query_pairs().collect::<std::collections::HashMap<_,_>>();
+                let offset: usize = q.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let limit: usize = q.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100);
+                let lists = vec![
+                    serde_json::json!({"id":"l1","title":"A","category":"Home","type":"simple","items":[],"createdAt":"2024-01-01T00:00:00.000Z","updatedAt":"2024-01-01T00:00:00.000Z"}),
+                    serde_json::json!({"id":"l2","title":"B","category":"Home","type":"simple","items":[],"createdAt":"2024-01-01T00:00:00.000Z","updatedAt":"2024-01-01T00:00:00.000Z"}),
+                ];
+                let total = lists.len();
+                let page = lists.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"checklists": page, "total": total}))
+            })
+            .mount(&s).await;
+        let mut c = JottyClient::new(&s.uri(), "ck").unwrap();
+        c.set_catalog_page_size(page_size);
+        let inv = c.get_checklists_inventory().await.unwrap();
+        assert_eq!(inv.items.len(), 2);
+        assert!(matches!(inv.completeness, InventoryCompleteness::Complete));
     }
 
     #[test]
