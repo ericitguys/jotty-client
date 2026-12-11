@@ -104,9 +104,11 @@ pub fn insert_local_list(conn: &Connection, n: &NewChecklist) -> AppResult<Check
 
 pub fn update_local_list(conn: &Connection, id: &str, title: Option<&str>, category: Option<&str>) -> AppResult<ChecklistRow> {
     let existing = get_checklist(conn, id)?.ok_or_else(|| crate::error::AppError::Other("list not found".into()))?;
+    // stage-2 L1: stamp the EDIT's wall clock (mirrors notes::update_local) —
+    // the envelope guard compares the server's stamp against this edit clock.
     conn.execute(
-        "UPDATE checklists SET title=?2, category=?3, dirty=1 WHERE id=?1",
-        rusqlite::params![id, title.unwrap_or(&existing.title), category.unwrap_or(&existing.category)],
+        "UPDATE checklists SET title=?2, category=?3, dirty=1, updated_at=?4 WHERE id=?1",
+        rusqlite::params![id, title.unwrap_or(&existing.title), category.unwrap_or(&existing.category), Utc::now().to_rfc3339()],
     )?;
     Ok(get_checklist(conn, id)?.unwrap())
 }
@@ -141,6 +143,17 @@ pub fn clear_local_edit(conn: &Connection, id: &str) -> AppResult<()> {
     // server's envelope truth.
     conn.execute("UPDATE checklists SET dirty=0, updated_at=NULL WHERE id=?1", [id])?;
     Ok(())
+}
+
+/// Adopt a server checklist (the checklist-envelope yield, stage-2 L1): the
+/// server's title/category/list_type/stamps take over locally, dirty cleared,
+/// FTS refreshed — the envelope mirror of notes::adopt_server.
+pub fn adopt_server(conn: &Connection, c: &crate::jotty::models::ServerChecklist) -> AppResult<()> {
+    conn.execute(
+        "UPDATE checklists SET title=?2, category=?3, list_type=?4, updated_at=?5, dirty=0, deleted_at=NULL WHERE id=?1",
+        rusqlite::params![c.id, c.title, c.category, c.list_type.clone().unwrap_or_else(|| "simple".into()), c.updated_at],
+    )?;
+    items::reconcile(conn, &c.id, &items::flatten(&c.items))
 }
 
 pub fn mark_list_synced(conn: &Connection, id: &str, server_updated_at: &str) -> AppResult<()> {

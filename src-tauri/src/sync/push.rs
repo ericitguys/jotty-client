@@ -77,7 +77,10 @@ fn remap_note_create(conn: &mut Connection, old_id: &str, created: &ServerNote) 
 /// 1. A later pending update op for the same note exists -> this op is an
 ///    INTERMEDIATE state of an op chain that converges on its last op: consume
 ///    without sending (the intermediate content only widens the clobber window).
-/// 2. Catalog unreachable/failed -> plain replay (never make sync worse).
+/// 2. Catalog unreachable/failed -> DEFER: keep the op pending with NO attempt
+///    tick and end the cycle — the old "blind replay" rule was the clobber
+///    hazard itself (the guard could not see a raced writer). Bounded: one
+///    cycle of deferral, then it converges on a clean cycle.
 /// 3. Server note missing -> plain replay (GET error rules own it; PUT's own
 ///    404/conflict handling follows).
 /// 4. Server copy matches the PUT's full field set (title+category trimmed-
@@ -108,6 +111,17 @@ async fn preflight_note_update(
             guard.as_mut().expect("guard inserted above")
         }
     };
+    // (0) GUARD-ABLE-ONLY: a queued edit without its local row (older enqueue
+    // paths, pre-cutover ops) cannot be guard-evaluated — legacy replay; the
+    // PUT error rules own it (and no catalog fetch is spent on it).
+    let row_present: bool = conn.query_row(
+        "SELECT COUNT(*) FROM notes WHERE id=?1",
+        [entity_id],
+        |r| r.get::<_, i64>(0),
+    ).map(|c| c > 0)?;
+    if !row_present {
+        return Ok(NotePreflight::Replay);
+    }
     // (1a) stamp CAPTURE FIRST-SIGHT — before any adoption/restamp this cycle
     // can move the row (kimi closure-2 HIGH: the FINAL op's compare must use
     // its own edit clock, not a stamp an intermediate's adoption left behind)
@@ -135,15 +149,20 @@ async fn preflight_note_update(
         return Ok(NotePreflight::Consume);
     }
     if state.catalog_failed {
-        return Ok(NotePreflight::Replay);
+        return Err(AppError::Other("defer cycle: notes catalog already failed this cycle — deferring".into()));
     }
-    // (3) the CURRENT server copy: a broken/unreachable catalog DEGRADES the
-    // whole cycle to plain replay; a successful fetch WITHOUT this id is a
-    // normal miss -> Replay (the PUT error rules own it)
+    // (3) the CURRENT server copy: an unreachable catalog no longer degrades to
+    // a blind replay — the write DEFERS to a clean cycle (stage-2 L1); a
+    // successful fetch WITHOUT this id is a normal miss -> Replay (the PUT
+    // error rules own it)
     let server = match client.get_notes().await {
         Err(_) => {
             state.catalog_failed = true;
-            return Ok(NotePreflight::Replay);
+            // stage-2 L1 catalog law (leaf-Q MEDIUM): the old rule degraded the
+            // cycle to a BLIND replay — the exact clobber hazard (we cannot see
+            // a raced writer). The write DEFERS: kept pending, retried on a
+            // clean cycle, no attempt tick.
+            return Err(AppError::Other("defer cycle: notes catalog unreachable — the note write is deferred to the next clean cycle".into()));
         }
         Ok(list) => list.into_iter().find(|n| n.id == entity_id),
     };
@@ -294,14 +313,19 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                     }
                 }
                 ("note", "update") => {
-                    match preflight_note_update(conn, client, &mut guard, op.seq, &op.entity_id, &payload).await? {
-                        NotePreflight::Consume => {
+                    // NOTE: no `?` after the preflight call — a Defer (catalog
+                    // unreachable) must reach the outer Err classification
+                    // (keep-pending + cycle end), not escape the loop.
+                    let pre_result = preflight_note_update(conn, client, &mut guard, op.seq, &op.entity_id, &payload).await;
+                    match pre_result {
+                        Err(e) => Err(e),
+                        Ok(NotePreflight::Consume) => {
                             // intermediate of an op chain: consumed without any
                             // row write or server write (the outer wrapper does
                             // mark_done + pushed)
                             Ok(())
                         }
-                        NotePreflight::YieldAndAdopt(server) => {
+                        Ok(NotePreflight::YieldAndAdopt(server)) => {
                             // Consume + converge: adopt the server's verbatim copy,
                             // never PUT (clobber report 2026-12-11: a queued stale
                             // desktop edit overwrote the phone's newer version).
@@ -309,7 +333,7 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                             notes::adopt_server(conn, &server)?;
                             Ok(())
                         }
-                        NotePreflight::Replay => match client.update_note(
+                        Ok(NotePreflight::Replay) => match client.update_note(
                             &op.entity_id,
                             payload["title"].as_str().unwrap_or(""),
                             payload["content"].as_str().unwrap_or(""),
@@ -328,57 +352,166 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                         },
                     }
                 }
-                ("note", "delete") => client.delete_note(&op.entity_id).await,
-                ("checklist", "create") => match client.create_checklist(
-                    payload["title"].as_str().unwrap_or(""),
-                    payload["category"].as_str().unwrap_or("Uncategorized"),
-                ).await {
-                    Ok(created) => {
-                        let new_id = created.id.clone();
-                        {
-                            let tx = conn.transaction()?;
-                            tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
-                            let old_id = payload["temp_id"].as_str().unwrap_or(&op.entity_id).to_string();
-                            tx.execute("UPDATE checklists SET id=?2, dirty=0 WHERE id=?1", rusqlite::params![old_id, new_id])?;
-                            tx.execute("UPDATE checklists SET updated_at=?2 WHERE id=?1", rusqlite::params![new_id, created.updated_at])?;
-                            tx.execute("UPDATE checklist_items SET checklist_id=?2 WHERE checklist_id=?1", rusqlite::params![old_id, new_id])?;
-                            tx.execute("UPDATE outbox SET payload=json_set(payload, '$.checklist_id', ?2) WHERE state='pending' AND json_extract(payload, '$.checklist_id')=?1", rusqlite::params![old_id, new_id])?;
-                            tx.execute("DELETE FROM lists_fts WHERE id=?1", rusqlite::params![old_id])?;
-                            outbox::remap_entity_id(&tx, "checklist", &old_id, &new_id)?;
-                            tx.commit()?;
+                ("note", "delete") => match client.delete_note(&op.entity_id).await {
+                    Ok(()) => Ok(()),
+                    // L1 idempotent delete (stage-2): a 404 on a delete means the
+                    // desired end state ALREADY exists server-side (a crash-lost
+                    // ack, or another device got there first) — consume it, do
+                    // not bury the user in a conflict for a no-op.
+                    Err(AppError::Api { status: 404 | 410, .. }) => Ok(()),
+                    Err(e) => Err(e),
+                },
+                ("checklist", "create") => {
+                    // L1 create idempotency (stage-2, leaf-Q HIGH): a RETRY of a
+                    // checklist create whose first attempt may have landed (lost
+                    // ack / crash before mark_done) must fingerprint-match the
+                    // catalog (title+category) and ADOPT the existing list
+                    // instead of POSTing a duplicate.
+                    if op.attempts >= 1 {
+                        match client.get_checklists().await {
+                            Err(_) => Err(AppError::Other("defer cycle: checklist catalog unreachable for create retry".into())),
+                            Ok(list) => match list.into_iter().find(|c| {
+                                c.title.trim() == payload["title"].as_str().unwrap_or("").trim()
+                                    && c.category.trim() == payload["category"].as_str().unwrap_or("Uncategorized").trim()
+                            }) {
+                                Some(existing) => {
+                                    let temp_id = payload["temp_id"].as_str().unwrap_or(&op.entity_id).to_string();
+                                    adopt_created_checklist(conn, &temp_id, &existing.id, &existing.updated_at)?;
+                                    Ok(())
+                                }
+                                None => post_create_checklist(conn, client, &payload, &op.entity_id).await,
+                            },
                         }
-                        Ok(())
+                    } else {
+                        post_create_checklist(conn, client, &payload, &op.entity_id).await
                     }
-                    Err(e) => Err(e),
                 }
-                ("checklist", "update") => match client.update_checklist(
-                    &op.entity_id,
-                    payload["title"].as_str().unwrap_or(""),
-                    payload["category"].as_str().unwrap_or("Uncategorized"),
-                ).await {
-                    Ok(()) => {
-                        let tx = conn.transaction()?;
-                        checklists::mark_list_synced(&tx, &op.entity_id, &chrono::Utc::now().to_rfc3339())?;
-                        tx.commit()?;
-                        Ok(())
+                ("checklist", "update") => {
+                    // L1 server-master guard (stage-2, leaf-Q HIGH): the
+                    // checklist envelope PUT used to be blind — an offline
+                    // rename clobbered a newer server rename. Judge against the
+                    // live catalog like the note/update guard: full-field
+                    // idempotency already-satisfied → consume; server moved
+                    // past the edit clock → adopt; else replay.
+                    let row_present = checklists::get_checklist(conn, &op.entity_id)?.is_some();
+                    if !row_present {
+                        // GUARD-ABLE-ONLY (mirrors the note guard's rule 0): a
+                        // queued envelope edit without its local row (legacy ops)
+                        // replays; the PUT's own error rules own it — no catalog
+                        // fetch is spent on an unguardable op.
+                        match client.update_checklist(
+                            &op.entity_id,
+                            payload["title"].as_str().unwrap_or(""),
+                            payload["category"].as_str().unwrap_or("Uncategorized"),
+                        ).await {
+                            Ok(()) => {
+                                let tx = conn.transaction()?;
+                                checklists::mark_list_synced(&tx, &op.entity_id, &chrono::Utc::now().to_rfc3339())?;
+                                tx.commit()?;
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                    match client.get_checklists().await {
+                        Err(_) => Err(AppError::Other("defer cycle: checklist catalog unreachable — refusing a blind envelope PUT".into())),
+                        Ok(list) => match list.into_iter().find(|c| c.id == op.entity_id) {
+                            None => {
+                                // server list gone: the PUT's own 404 rules own it
+                                match client.update_checklist(
+                                    &op.entity_id,
+                                    payload["title"].as_str().unwrap_or(""),
+                                    payload["category"].as_str().unwrap_or("Uncategorized"),
+                                ).await {
+                                    Ok(()) => {
+                                        let tx = conn.transaction()?;
+                                        checklists::mark_list_synced(&tx, &op.entity_id, &chrono::Utc::now().to_rfc3339())?;
+                                        tx.commit()?;
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                }
+                            }
+                            Some(server) => {
+                                let title = payload["title"].as_str().unwrap_or("");
+                                let category = payload["category"].as_str().unwrap_or("Uncategorized");
+                                if server.title.trim() == title.trim() && server.category.trim() == category.trim() {
+                                    // idempotent: the server already carries this envelope
+                                    checklists::mark_list_synced(conn, &op.entity_id, &server.updated_at)?;
+                                    Ok(())
+                                } else {
+                                    let row_clock: Option<String> = checklists::get_checklist(conn, &op.entity_id)?.and_then(|c| c.updated_at);
+                                    if !notes::local_stamp_not_older(row_clock.as_deref(), &server.updated_at) {
+                                        // the server wrote AFTER this edit: yield + adopt
+                                        checklists::adopt_server(conn, &server)
+                                    } else {
+                                        match client.update_checklist(&op.entity_id, title, category).await {
+                                            Ok(()) => {
+                                                let tx = conn.transaction()?;
+                                                checklists::mark_list_synced(&tx, &op.entity_id, &server.updated_at)?;
+                                                tx.commit()?;
+                                                Ok(())
+                                            }
+                                            Err(e) => Err(e),
+                                        }
+                                    }
+                                }
+                            }
+                        },
                     }
-                    Err(e) => Err(e),
+                    }
                 }
-                ("checklist", "delete") => client.delete_checklist(&op.entity_id).await,
+                ("checklist", "delete") => match client.delete_checklist(&op.entity_id).await {
+                    Ok(()) => Ok(()),
+                    // L1 idempotent delete (mirror of notes)
+                    Err(AppError::Api { status: 404 | 410, .. }) => Ok(()),
+                    Err(e) => Err(e),
+                },
                 ("checklist_item", "create") => match fetch_list_snapshot(client, &item_list_id).await {
                     Ok(snap) => match resolve_parent_path(conn, &snap.items, &payload, &mut claims) {
-                        Ok(parent_path) => match client.create_item(
-                            &item_list_id,
-                            payload["text"].as_str().unwrap_or(""),
-                            parent_path.as_deref(),
-                            // kanban cards carry their create-time column (T2 ruling):
-                            // plain-list payloads have no status key -> as_str() -> None
-                            // -> body unchanged (Ruling D byte-identical).
-                            payload["status"].as_str(),
-                        ).await {
-                            Ok(()) => Ok(()),
-                            Err(e) => Err(e),
-                        },
+                        Ok(parent_path) => {
+                            // L1 create idempotency (stage-2, leaf-Q HIGH): a
+                            // RETRY whose first POST may have landed must not
+                            // duplicate the card — fingerprint on text+status
+                            // within the intended parent.
+                            if op.attempts >= 1 {
+                                let flat = items::flatten(&snap.items);
+                                let want_status = payload["status"].as_str().map(|s| s.to_string());
+                                let parent_prefix = parent_path.as_ref().map(|p| format!("{p}."));
+                                let dup = flat.iter().find(|f| {
+                                    f.text.trim() == payload["text"].as_str().unwrap_or("").trim()
+                                        && match (&want_status, &f.status) {
+                                            (Some(w), Some(s)) => s == w,
+                                            (Some(_), None) => false,
+                                            _ => true,
+                                        }
+                                        && match &parent_prefix {
+                                            Some(prefix) => f.path.starts_with(prefix.as_str()),
+                                            None => !f.path.contains('.'),
+                                        }
+                                });
+                                if dup.is_some() {
+                                    Ok(())
+                                } else {
+                                    client.create_item(
+                                        &item_list_id,
+                                        payload["text"].as_str().unwrap_or(""),
+                                        parent_path.as_deref(),
+                                        payload["status"].as_str(),
+                                    ).await
+                                }
+                            } else {
+                                client.create_item(
+                                    &item_list_id,
+                                    payload["text"].as_str().unwrap_or(""),
+                                    parent_path.as_deref(),
+                                    // kanban cards carry their create-time column (T2 ruling):
+                                    // plain-list payloads have no status key -> as_str() -> None
+                                    // -> body unchanged (Ruling D byte-identical).
+                                    payload["status"].as_str(),
+                                ).await
+                            }
+                        }
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
@@ -576,6 +709,11 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                                 items::delete_local(conn, payload["item_local_id"].as_str().unwrap_or(&op.entity_id))?;
                                 Ok(())
                             }
+                            // L1 idempotent delete: the card is already gone server-side
+                            Err(AppError::Api { status: 404 | 410, .. }) => {
+                                items::delete_local(conn, payload["item_local_id"].as_str().unwrap_or(&op.entity_id))?;
+                                Ok(())
+                            }
                             Err(e) => Err(e),
                         },
                         Err(e) => Err(e),
@@ -615,6 +753,14 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                     outbox::mark_conflict(conn, op.seq, &e.to_string())?;
                     stats.conflicts += 1;
                 }
+                // L1 catalog law (stage-2, leaf-Q MEDIUM): a preflight/snapshot
+                // fetch that failed means we could not SEE a raced writer — a
+                // blind write here is the exact clobber hazard. The op is kept
+                // pending with NO attempt tick and the cycle ends; everything
+                // converges on a clean cycle.
+                Err(e) if e.to_string().starts_with("defer cycle") => {
+                    return Ok(stats);
+                }
                 Err(e) => {
                     outbox::record_attempt(conn, op.seq, &e.to_string())?;
                     // transient error: stop FIFO replay this run
@@ -624,6 +770,37 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
         }
     }
     Ok(stats)
+}
+
+/// POST the checklist-create payload; on success remap the local temp id the
+/// same way the legacy inline arm did (single transaction, FK deferred).
+/// `fallback_old_id` = op.entity_id (the legacy temp-id fallback).
+async fn post_create_checklist(conn: &mut Connection, client: &JottyClient, payload: &serde_json::Value, fallback_old_id: &str) -> AppResult<()> {
+    match client.create_checklist(
+        payload["title"].as_str().unwrap_or(""),
+        payload["category"].as_str().unwrap_or("Uncategorized"),
+    ).await {
+        Ok(created) => {
+            let temp_id = payload["temp_id"].as_str().unwrap_or(fallback_old_id).to_string();
+            adopt_created_checklist(conn, &temp_id, &created.id, &created.updated_at)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Bind a created checklist's server id onto a local temp-id row (both the
+/// fresh-create path and the retry-fingerprint adopt path converge here).
+fn adopt_created_checklist(conn: &mut Connection, temp_id: &str, new_id: &str, server_updated_at: &str) -> AppResult<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON")?;
+    tx.execute("UPDATE checklists SET id=?2, dirty=0 WHERE id=?1", rusqlite::params![temp_id, new_id])?;
+    tx.execute("UPDATE checklists SET updated_at=?2 WHERE id=?1", rusqlite::params![new_id, server_updated_at])?;
+    tx.execute("UPDATE checklist_items SET checklist_id=?2 WHERE checklist_id=?1", rusqlite::params![temp_id, new_id])?;
+    tx.execute("UPDATE outbox SET payload=json_set(payload, '$.checklist_id', ?2) WHERE state='pending' AND json_extract(payload, '$.checklist_id')=?1", rusqlite::params![temp_id, new_id])?;
+    tx.execute("DELETE FROM lists_fts WHERE id=?1", rusqlite::params![temp_id])?;
+    outbox::remap_entity_id(&tx, "checklist", temp_id, new_id)?;
+    tx.commit()?;
+    Ok(())
 }
 
 async fn fetch_list_snapshot(client: &JottyClient, list_id: &str) -> AppResult<crate::jotty::models::ServerChecklist> {
@@ -678,6 +855,7 @@ async fn close_item_group(conn: &Connection, client: &JottyClient, list_id: &str
 fn resolve_with_claims(
     item_local_id: &str,
     server_path: Option<&str>,
+    server_item_id: Option<&str>,
     text: &str,
     snap_items: &[ServerItem],
     claims: &mut Vec<(String, String, String)>,
@@ -700,12 +878,26 @@ fn resolve_with_claims(
     // (b) stored-path identity hit — UPDATE-ARM-ONLY (fix round 2, re-review N1:
     // check/delete/create-parent ops at a present-but-drifted stored path fall through
     // to the text fallback below; only the update arm may patch without text equality)
+    // stage-2 (leaf-Q MEDIUM, wrong-card class): the path tenant must also carry
+    // the row's server_item_id when BOTH are known — a replaced card (deleted +
+    // re-added at the same index) gets a NEW id; patching through the stale path
+    // targeted the WRONG card. Id mismatch falls through to the text fallback
+    // (and to conflict when the renamed target cannot be re-resolved), which is
+    // exactly the check-arm's proven discipline.
     if update_arm {
         if let Some(p) = server_path {
-            if let Some(t) = text_at(p) {
-                claims.retain(|(id, _, _)| id != item_local_id);
-                claims.push((item_local_id.to_string(), p.to_string(), t));
-                return Some(p.to_string());
+            if let Some(f) = flat.iter().find(|f| f.path == p) {
+                let id_ok = match (server_item_id, &f.id) {
+                    (Some(row_id), Some(snapshot_id)) => snapshot_id == row_id,
+                    _ => true, // either side id-less: cannot verify, legacy behavior
+                };
+                if id_ok {
+                    if let Some(t) = Some(f.text.clone()) {
+                        claims.retain(|(id, _, _)| id != item_local_id);
+                        claims.push((item_local_id.to_string(), p.to_string(), t));
+                        return Some(p.to_string());
+                    }
+                }
             }
         }
     }
@@ -749,6 +941,7 @@ fn resolve_item_target(
     resolve_with_claims(
         item_local_id,
         row.server_path.as_deref(),
+        row.server_item_id.as_deref(),
         &row.text,
         snap_items,
         claims,
@@ -774,6 +967,7 @@ fn resolve_delete_target(
         if let Some(p) = resolve_with_claims(
             item_local_id,
             row.server_path.as_deref(),
+            row.server_item_id.as_deref(),
             &row.text,
             snap_items,
             claims,
@@ -840,6 +1034,7 @@ fn resolve_parent_path(
     resolve_with_claims(
         parent_local_id,
         row.server_path.as_deref(),
+        row.server_item_id.as_deref(),
         &row.text,
         snap_items,
         claims,
@@ -1118,6 +1313,14 @@ mod tests {
     #[tokio::test]
     async fn note_create_remaps_temp_id_and_pending_ops() {
         let s = MockServer::start().await;
+        // the queued update op (remapped to srv-1) now passes the note guard:
+        // the catalog (key "notes", per client.get_notes) carries srv-1 with an
+        // OLD stamp → replay → PUT below.
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{"id":"srv-1","title":"T","content":"c","category":"Home","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","owner":"u"}]
+            })))
+            .mount(&s).await;
         Mock::given(method("POST")).and(path("/api/notes"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "success": true,
@@ -1153,8 +1356,204 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checklist_update_yields_to_a_newer_server_envelope() {
+        // stage-2 L1 (leaf-Q HIGH): the checklist envelope PUT used to be blind.
+        // An offline rename (row stamp = edit clock 10:00) meets a server list
+        // stamped 10:30 → the queued edit YIELDS: no PUT, the row adopts the
+        // server envelope.
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "checklists": [{"id":"L1","title":"Server Title","category":"Work","listType":"simple","items":[],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:30:00.000Z"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/checklists/L1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('L1','Offline Rename','Work','simple','2026-12-15T10:00:00.000Z','2026-12-15T10:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "checklist", "L1", &serde_json::json!({"title":"Offline Rename","category":"Work"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1);
+        let row = crate::db::checklists::get_checklist(&conn, "L1").unwrap().unwrap();
+        assert_eq!(row.title, "Server Title", "the queued stale rename must yield to the master");
+        assert!(!row.dirty);
+    }
+
+    #[tokio::test]
+    async fn checklist_update_replays_when_the_server_has_not_moved() {
+        // the edit is the newest thing in its lineage (server 09:00 < row clock
+        // 10:00): the PUT fires and the server's post-PUT stamp syncs locally
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "checklists": [{"id":"L1","title":"Old","category":"Work","listType":"simple","items":[],"createdAt":"2026-12-15T08:00:00.000Z","updatedAt":"2026-12-15T09:00:00.000Z"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/checklists/L1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"success":true,"data":{"id":"L1","title":"Offline Rename","category":"Work","listType":"simple","items":[],"createdAt":"2026-12-15T08:00:00.000Z","updatedAt":"2026-12-15T11:00:00.000Z"}})))
+            .expect(1)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('L1','Offline Rename','Work','simple','2026-12-15T08:00:00.000Z','2026-12-15T10:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "checklist", "L1", &serde_json::json!({"title":"Offline Rename","category":"Work"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1);
+    }
+
+    #[tokio::test]
+    async fn checklist_update_server_already_matches_is_idempotent() {
+        // full-field idempotency: the server ALREADY carries the envelope (a
+        // crash-lost ack) → consume + sync to the server's stamp, zero PUT
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "checklists": [{"id":"L1","title":"Offline Rename","category":"Work","listType":"simple","items":[],"createdAt":"2026-12-15T08:00:00.000Z","updatedAt":"2026-12-15T10:45:00.000Z"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/checklists/L1"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('L1','Offline Rename','Work','simple','2026-12-15T08:00:00.000Z','2026-12-15T10:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "checklist", "L1", &serde_json::json!({"title":"Offline Rename","category":"Work"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1);
+        let row = crate::db::checklists::get_checklist(&conn, "L1").unwrap().unwrap();
+        assert_eq!(row.updated_at, Some("2026-12-15T10:45:00.000Z".to_string()), "the server's stamp syncs without a write");
+    }
+
+    #[tokio::test]
+    async fn checklist_create_retry_adopts_the_existing_server_list() {
+        // stage-2 L1 (leaf-Q HIGH, duplicate class): a retried create whose
+        // first POST may have landed never POSTs again — the catalog holds the
+        // same title/category → the temp id remaps onto it.
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "checklists": [{"id":"srv-L1","title":"New List","category":"Work","listType":"simple","items":[],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:05:00.000Z"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("POST")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('tmp-L1','New List','Work','simple','2026-12-15T10:00:00.000+00:00','2026-12-15T10:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "create", "checklist", "tmp-L1", &serde_json::json!({"temp_id":"tmp-L1","title":"New List","category":"Work"})).unwrap();
+        outbox::record_attempt(&conn, 1, "lost response (seeded retry)").unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1);
+        let row = crate::db::checklists::get_checklist(&conn, "srv-L1").unwrap();
+        assert!(row.is_some(), "the temp id remapped onto the adopted server list");
+        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE state='pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[tokio::test]
+    async fn item_create_retry_does_not_duplicate_the_card() {
+        // stage-2 L1 (leaf-Q HIGH): the create endpoint ack is text-only; a
+        // retry whose POST may have landed fingerprint-matches the snapshot
+        // (parent + text + status) and consumes without re-POSTing.
+        let s = MockServer::start().await;
+        // fetch_list_snapshot calls the WHOLE catalog (get_checklists) — b1
+        // must be in it, with the card already present at a top-level path.
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "checklists": [{"id":"b1","title":"B","category":"Work","listType":"simple","items":[{"itemId":"s1","text":"Buy milk","completed":false,"type":"simple","children":[]}],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T10:05:00.000Z"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("POST")).and(path("/api/checklists/b1/items"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('b1','B','Work','simple','2026-12-15T10:00:00.000+00:00','2026-12-15T10:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO checklist_items (local_id, checklist_id, text, position, server_path, dirty) VALUES ('it1','b1','Buy milk',0,'0',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "create", "checklist_item", "it1", &serde_json::json!({"checklist_id":"b1","item_local_id":"it1","text":"Buy milk"})).unwrap();
+        outbox::record_attempt(&conn, 1, "lost response (seeded retry)").unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 1);
+        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE state='pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 0, "the retried create consumed without re-POSTing");
+    }
+
+    #[tokio::test]
+    async fn item_update_refuses_a_replaced_card_at_the_stored_path() {
+        // stage-2 L1 (leaf-Q MEDIUM, wrong-card class): device B deleted the
+        // card and added a DIFFERENT one at the same index — the stored path's
+        // tenant id no longer matches the row's server_item_id, so the stored
+        // path identity hit is refused; the text fallback cannot re-resolve a
+        // rename's target → sentinel conflict (never a wrong-card PATCH).
+        let s = MockServer::start().await;
+        // the whole-catalog fetch must return b1 with the REPLACED card
+        // (server_item_id NEW-ID ≠ the row's OLD-ID) at the same stored path.
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "checklists": [{"id":"b1","title":"B","category":"Work","listType":"simple","items":[{"id":"NEW-ID","text":"Beta","completed":false,"status":null,"children":[]}],"createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T11:00:00.000Z"}]
+            })))
+            .mount(&s).await;
+        Mock::given(method("PATCH")).and(path("/api/checklists/b1/items/0"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('b1','B','Work','simple','2026-12-15T10:00:00.000+00:00','2026-12-15T10:00:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO checklist_items (local_id, checklist_id, text, position, server_path, server_item_id, dirty) VALUES ('it1','b1','New Text',0,'0','OLD-ID',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "checklist_item", "it1", &serde_json::json!({"checklist_id":"b1","item_local_id":"it1","text":"New Text"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.conflicts, 1, "an unresolvable rename target must conflict, never PATCH the wrong card");
+    }
+
+    #[tokio::test]
     async fn checklist_create_remaps_and_update_pushes() {
         let s = MockServer::start().await;
+        // the update op (title L2, remapped to srv-l) now passes the envelope
+        // guard: catalog srv-l at the SAME stamp the create adopted (no server
+        // movement) but a different title → full-field mismatch → replay PATCH.
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "checklists": [{"id":"srv-l","title":"L","category":"Home","listType":"simple","items":[],"createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z"}]
+            })))
+            .mount(&s).await;
         Mock::given(method("POST")).and(path("/api/checklists"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "success": true,
@@ -1364,17 +1763,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn note_update_replays_when_the_catalog_fetch_fails() {
-        // never make sync worse: an unreachable/broken catalog endpoint falls
-        // back to the plain replay for the whole cycle (this is also what keeps
-        // every pre-existing note-op fence green without extra GET mocks)
+    async fn catalog_failure_defers_the_note_write_without_blind_replay() {
+        // stage-2 L1 (leaf-Q MEDIUM, catalog law CHANGED): the old "plain replay
+        // on a broken catalog" rule itself risked the clobber — the guard cannot
+        // see a raced writer when its fetch fails. The write now DEFERS: kept
+        // pending, NO attempt tick, zero server writes.
         let s = MockServer::start().await; // no GET /api/notes mock -> 404
         Mock::given(method("PUT")).and(path("/api/notes/n1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "success": true,
                 "data": {"id":"n1","title":"T","content":"c","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T11:06:00.000Z","owner":"u"}
             })))
-            .expect(1)
+            .expect(0)
             .mount(&s).await;
         let mut conn = db();
         // seeded under the mock's server id: the guard resolves ops against the catalog
@@ -1386,7 +1786,10 @@ mod tests {
         let client = JottyClient::new(&s.uri(), "ck").unwrap();
         let stats = push_pending(&mut conn, &client).await.unwrap();
         s.verify().await;
-        assert_eq!(stats.pushed, 1);
+        assert_eq!(stats.pushed, 0, "a deferred op is not consumed");
+        let batch = outbox::next_batch(&conn, 10).unwrap();
+        assert_eq!(batch.len(), 1, "the deferred op stays pending");
+        assert_eq!(batch[0].attempts, 0, "a defer must NOT tick the attempts ceiling");
     }
 
     #[tokio::test]
@@ -1562,7 +1965,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn note_delete_404_becomes_conflict_and_queue_continues() {
+    async fn note_delete_404_consumes_as_an_idempotent_end_state_and_queue_continues() {
+        // stage-2 L1: a delete whose target is ALREADY gone server-side (a
+        // crash-lost ack, or another device got there first) is a NO-OP, not a
+        // conflict — the desired end state exists; the queue keeps draining.
         let s = MockServer::start().await;
         Mock::given(method("DELETE")).and(path("/api/notes/gone-1"))
             .respond_with(ResponseTemplate::new(404).set_body_string("nope"))
@@ -1578,10 +1984,13 @@ mod tests {
         outbox::enqueue(&conn, "delete", "note", "gone-2", &serde_json::json!({})).unwrap();
         let client = JottyClient::new(&s.uri(), "ck").unwrap();
         let stats = push_pending(&mut conn, &client).await.unwrap();
-        assert_eq!(stats.conflicts, 1);
-        let conflicts = crate::db::outbox::next_batch(&conn, 10).unwrap();
-        // gone-1 is conflict (not pending); gone-2 → 500 → record_attempt, run stops (FIFO)
-        assert!(conflicts.iter().any(|o| o.entity_id == "gone-2"));
+        // gone-1 consumed as done (the 404 end state); gone-2 → 500 → the FIFO stops
+        assert_eq!(stats.pushed, 1);
+        assert_eq!(stats.conflicts, 0);
+        let batch = crate::db::outbox::next_batch(&conn, 10).unwrap();
+        assert!(batch.iter().any(|o| o.entity_id == "gone-2"));
+        let done_state: String = conn.query_row("SELECT state FROM outbox WHERE entity_id='gone-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done_state, "done");
     }
 
     #[tokio::test]
