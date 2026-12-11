@@ -76,9 +76,12 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
     // layer — when the row moved under this editor (voice retranscribe, delete,
     // another client), the flush is dropped instead of overwriting what landed.
     const outcome = await api.updateNoteChecked(id, v.title, content, v.category, ctx?.stamp ?? loadedStampRef.current);
-    if (outcome && outcome.applied && (!ctx || ctx.id === id)) {
-      // advance the known stamp so later sync events don't self-reload (leaf-E LOW);
-      // a ctx flush belongs to a note this surface may have moved off — don't touch the live ref
+    // closure-3 HIGH: a CTX flush (the note-switch reset) belongs to a departed
+    // note — its response stamp must NEVER touch the live base; and even the
+    // `ctx.id === loadedId` check races the switch (the flush can finish while
+    // loadedId still holds the OLD note). Only the no-ctx paths (timer, Save,
+    // unmount) are always the current surface.
+    if (outcome && outcome.applied && !ctx) {
       loadedStampRef.current = outcome.row.updatedAt ?? loadedStampRef.current;
     }
     await refreshAll();
@@ -635,7 +638,10 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
       />
       <div className="editor-foot">
         {autosave.saving && <span id="saving">saving…</span>}
-        <button className="cl-save" onClick={() => autosave.flush()}>Save</button>
+        {/* closure-3 LOW: a Save click while a flush is in flight can carry a
+            newer value but an older base that the durable layer would drop —
+            disable the button for the brief in-flight window */}
+        <button className="cl-save" disabled={autosave.saving} onClick={() => autosave.flush()}>Save</button>
       </div>
     </div>
   );

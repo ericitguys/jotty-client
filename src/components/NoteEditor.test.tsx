@@ -409,6 +409,38 @@ describe('NoteEditor', () => {
     expect(invoke).toHaveBeenCalledWith('update_note_checked', expect.objectContaining({ id: 'n1', title: 'T-draft', content: 'hello', category: 'Home' }));
   });
 
+  it('a switch flush does not poison the NEXT note\u2019s stamp base (closure-3 HIGH)', async () => {
+    // The A-flush's response stamp must never advance the newly-loaded B's
+    // base — otherwise B's first edit carries A's old stamp and the durable
+    // layer drops it (or the gate never fires again).
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_note' && args?.id === 'a1') {
+        return Promise.resolve({ id: 'a1', title: 'A', content: '<p>a body</p>', category: 'Home', updatedAt: '2026-01-01T00:00:00.000Z', deletedAt: null, dirty: false });
+      }
+      if (cmd === 'get_note' && args?.id === 'b1') {
+        return Promise.resolve({ id: 'b1', title: 'B', content: '<p>b body</p>', category: 'Home', updatedAt: '2026-02-01T00:00:00.000Z', deletedAt: null, dirty: false });
+      }
+      if (cmd === 'update_note_checked') {
+        // the durable layer echoes a NEW stamp for whichever note applied
+        return Promise.resolve({ applied: true, row: { id: args?.id, title: args?.title, content: args?.content, category: args?.category, updatedAt: args?.id === 'a1' ? '2026-01-02T00:00:00.000Z' : '2026-02-01T01:00:00.000Z', deletedAt: null, dirty: false } });
+      }
+      return Promise.resolve(null);
+    });
+    const { rerender } = render(<NoteEditor noteId="a1" />);
+    await waitFor(() => expect(screen.getByDisplayValue('A')).toBeInTheDocument());
+    // arm A's autosave, then switch to B — the pending A edit flushes mid-switch
+    fireEvent.change(screen.getByDisplayValue('A'), { target: { value: 'A-armed' } });
+    rerender(<NoteEditor noteId="b1" />);
+    // B loads; the A flush lands in the background (applied, stamp A1)
+    await waitFor(() => expect(screen.getByDisplayValue('B')).toBeInTheDocument());
+    // B's own edit must carry B's stamp (2026-02-01T00:00:00.000Z), never A's
+    fireEvent.change(screen.getByDisplayValue('B'), { target: { value: 'B-armed' } });
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    const bSaves = invoke.mock.calls.filter((c) => c[0] === 'update_note_checked' && (c[1] as Record<string, unknown>)?.id === 'b1');
+    expect(bSaves.length).toBeGreaterThanOrEqual(1);
+    expect((bSaves[0][1] as Record<string, unknown>).expectedUpdatedAt).toBe('2026-02-01T00:00:00.000Z');
+  });
+
   it('a keystroke landing mid-gate is never yanked (post-await re-check)', async () => {
     // the gate's get_note stays DEFERRED while the user types: the re-check
     // after the await must drop the reload instead of overwriting the edit

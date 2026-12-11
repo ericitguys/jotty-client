@@ -115,9 +115,10 @@ pub(crate) fn update_note_checked_inner(
     let pre = notes::get(&tx, id)?
         .ok_or_else(|| AppError::Other(format!("note {id} not found")))?;
     if pre.deleted_at.is_some() {
-        return Err(AppError::Other(format!(
-            "note {id} was deleted — refusing the update"
-        )));
+        // closure-3 LOW: this refusal arrives through fire-and-forget flushes —
+        // a THROW would surface as an unhandled rejection; a controlled drop
+        // (applied=false, the deleted row returned) keeps the hook's contract.
+        return Ok(NoteUpdateOutcome { applied: false, row: NoteDto::from(pre) });
     }
     if let Some(expected) = expected_updated_at {
         if row_stamp_moved_past_base(pre.updated_at.as_deref(), expected) {
@@ -1102,20 +1103,17 @@ where
     match keep {
         "server" => {
             let conn = state.db.lock().await;
-            // 2026-12-12 audit (leaf-P HIGH): keep-server used to ONLY mark the
-            // op done — the row stayed dirty=1, so the pull's dirty-shield
-            // blocked the very server truth the user chose. Drop the local
-            // edit's ownership flags first (notes/checklists have an explicit
-            // helper; other entities have no dirty flag to clear). BEST-EFFORT:
-            // a dead/missing op row must not block keep-server, so keep the
-            // old mark_done + do_sync behavior when the op is unresolvable.
+            // closure-3 LOW: a repair failure must NOT be silent — the user
+            // chose server-wins; a failure to drop the dirty shield would
+            // leave the row diverged without notice.
             if let Ok(op) = outbox::get(&conn, seq) {
-                let _ = match op.entity.as_str() {
+                let repair = match op.entity.as_str() {
                     "note" => crate::db::notes::clear_local_edit(&conn, &op.entity_id),
                     "checklist" => crate::db::checklists::clear_local_edit(&conn, &op.entity_id),
                     "checklist_item" => crate::db::items::clear_local_edit(&conn, &op.entity_id),
                     _ => Ok(()),
                 };
+                repair.map_err(|e| stage_err(keep, "repair", e))?;
             }
             outbox::mark_done(&conn, seq).map_err(|e| stage_err(keep, "outbox", e))?;
             drop(conn);
@@ -3231,7 +3229,11 @@ mod tests {
             )?)
         };
         let n_before = count_pending_updates(&conn).unwrap();
-        assert!(update_note_checked_inner(&mut conn, &note_id, Some(&fresh), Some("T".into()), Some("after-delete".into()), None).is_err());
+        // delete-while-open: the refusal is a CONTROLLED DROP (closure-3 LOW),
+        // not an error — the deleted row is returned untouched
+        let refused = update_note_checked_inner(&mut conn, &note_id, Some(&fresh), Some("T".into()), Some("after-delete".into()), None).unwrap();
+        assert!(!refused.applied);
+        assert_eq!(refused.row.content, "v2");
         let n_after = count_pending_updates(&conn).unwrap();
         assert_eq!(n_after, n_before, "the refused flush must not enqueue");
     }
