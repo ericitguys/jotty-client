@@ -408,4 +408,35 @@ describe('NoteEditor', () => {
     await new Promise((resolve) => setTimeout(resolve, 1100));
     expect(invoke).toHaveBeenCalledWith('update_note', { id: 'n1', title: 'T-draft', content: 'hello', category: 'Home' });
   });
+
+  it('a keystroke landing mid-gate is never yanked (post-await re-check)', async () => {
+    // the gate's get_note stays DEFERRED while the user types: the re-check
+    // after the await must drop the reload instead of overwriting the edit
+    let deferredNote!: (n: unknown) => void;
+    let holdGate = false;
+    invoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_note') {
+        if (holdGate) {
+          return new Promise((r) => { deferredNote = r; });
+        }
+        return Promise.resolve({ id: args?.id, title: 'T', content: '<p>hello</p>', category: 'Home', updatedAt: null, deletedAt: null, dirty: false });
+      }
+      if (cmd === 'update_note') return Promise.resolve({});
+      return Promise.resolve(null);
+    });
+    render(<NoteEditor noteId="n1" />);
+    await waitFor(() => expect(screen.getByDisplayValue('T')).toBeInTheDocument());
+    // arm the gate with the deferred fetch
+    holdGate = true;
+    emitSyncUpdated();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    // the user types DURING the gate's flight (armed autosave)
+    fireEvent.change(screen.getByDisplayValue('T'), { target: { value: 'typed-during-sync' } });
+    // resolve the deferred note (master truth, newer stamp)
+    deferredNote({ id: 'n1', title: 'T', content: '<p>master truth</p>', category: 'Home', updatedAt: '2026-12-15T12:00:00.000Z', deletedAt: null, dirty: false });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // the post-await re-check bails: the pending keystroke is NOT yanked
+    expect(screen.getByDisplayValue('typed-during-sync')).toBeInTheDocument();
+    holdGate = false;
+  });
 });

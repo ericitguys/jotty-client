@@ -69,21 +69,25 @@ fn remap_note_create(conn: &mut Connection, old_id: &str, created: &ServerNote) 
 
 /// Clobber guard (2026-12-11): judge a pending note/update op against the
 /// CURRENT server copy before replaying it. A queued op carries the edit-time
-/// payload; if the server moved after that edit's base (e.g. the phone updated
-/// the note while this device was offline), the blind PUT used to overwrite the
+/// payload and its EDIT-clock stamp (update_local stamps updated_at=now());
+/// if the server moved after that edit, the blind PUT used to overwrite the
 /// newer server copy. Decisions:
+/// 1a. The row's edit-clock stamp is captured FIRST-SIGHT (before any adopt in
+///     this cycle can restamp the row).
 /// 1. A later pending update op for the same note exists -> this op is an
 ///    INTERMEDIATE state of an op chain that converges on its last op: consume
 ///    without sending (the intermediate content only widens the clobber window).
 /// 2. Catalog unreachable/failed -> plain replay (never make sync worse).
 /// 3. Server note missing -> plain replay (GET error rules own it; PUT's own
 ///    404/conflict handling follows).
-/// 4. Server content trailing-equal to the payload -> idempotent: consume and
-///    adopt the server's verbatim bytes (restamps; no write, no churn).
-/// 5. Server stamp newer than the local BASE stamp (the row's updated_at —
-///    update_local never touches it, so it stays in the server-clock domain:
-///    skew-free) -> yield: consume and adopt the server's verbatim copy.
-/// 6. Otherwise -> replay the op (the local edit's base is current).
+/// 4. Server copy matches the PUT's full field set (title+category trimmed-
+///    exact, content trailing-normalized) -> idempotent: consume and adopt the
+///    server's verbatim bytes (restamps; no write, no churn).
+/// 5. Server stamp newer than the edit clock -> yield: consume and adopt the
+///    server's verbatim copy.
+/// 6. Otherwise -> replay the op (the client edit is the newest thing in its
+///    lineage: server-master is not contradicted because the server had not
+///    spoken after the edit).
 async fn preflight_note_update(
     conn: &Connection,
     client: &JottyClient,
@@ -104,6 +108,32 @@ async fn preflight_note_update(
             guard.as_mut().expect("guard inserted above")
         }
     };
+    // (1a) stamp CAPTURE FIRST-SIGHT — before any adoption/restamp this cycle
+    // can move the row (kimi closure-2 HIGH: the FINAL op's compare must use
+    // its own edit clock, not a stamp an intermediate's adoption left behind)
+    if !state.stamps.contains_key(entity_id) {
+        let stamp: Option<String> = conn
+            .query_row("SELECT updated_at FROM notes WHERE id=?1", [entity_id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()
+            .map(|o| o.flatten())?;
+        state.stamps.insert(entity_id.to_string(), stamp);
+    }
+    // (1) an op chain converges on its LAST pending update op for the note:
+    //    intermediates are CONSUMED WITHOUT A ROW WRITE (their transient
+    //    content would only widen the clobber window; adopting it would also
+    //    restamp the row mid-chain); the final op carries the converged state.
+    //    Pure outbox-SQL decision — no catalog fetch needed.
+    let later: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM outbox WHERE state='pending' AND entity='note'
+         AND entity_id=?1 AND op_type='update' AND seq>?2",
+        rusqlite::params![entity_id, this_seq],
+        |r| r.get(0),
+    )?;
+    if later > 0 {
+        return Ok(NotePreflight::Consume);
+    }
     if state.catalog_failed {
         return Ok(NotePreflight::Replay);
     }
@@ -121,19 +151,6 @@ async fn preflight_note_update(
         Some(n) => n,
         None => return Ok(NotePreflight::Replay),
     };
-    // (1) an op chain converges on its LAST pending update op for the note:
-    //    intermediates are consumed + adopt the current server copy (their
-    //    transient content only widens the clobber window; the final op
-    //    carries the converged state)
-    let later: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM outbox WHERE state='pending' AND entity='note'
-         AND entity_id=?1 AND op_type='update' AND seq>?2",
-        rusqlite::params![entity_id, this_seq],
-        |r| r.get(0),
-    )?;
-    if later > 0 {
-        return Ok(NotePreflight::YieldAndAdopt(server.clone()));
-    }
     // (4) the server already carries this edit EXACTLY as the PUT would send it
     // (title + category trimmed-exact, content trailing-normalized): consume +
     // adopt. Content-ONLY equality is NOT idempotent — kimi round (HIGH): a
@@ -152,23 +169,13 @@ async fn preflight_note_update(
     if title_matches && category_matches && content_matches {
         return Ok(NotePreflight::YieldAndAdopt(server.clone()));
     }
-    // rule (5) comment fix (edit-stamping): the row's stamp is now the EDIT's
-    // wall clock, so "server newer" answers "did the server write after I made
-    // this edit?" — still server-vs-client wall clocks (NTP), but the exact
-    // semantics the clobber report needs.
-    let local_stamp: Option<String> = match state.stamps.get(entity_id) {
-        Some(s) => s.clone(),
-        None => {
-            let stamp: Option<String> = conn
-                .query_row("SELECT updated_at FROM notes WHERE id=?1", [entity_id], |r| {
-                    r.get::<_, Option<String>>(0)
-                })
-                .optional()
-                .map(|o| o.flatten())?;
-            state.stamps.insert(entity_id.to_string(), stamp.clone());
-            stamp
-        }
-    };
+    // rule (5) (edit stamping): the captured stamp is the EDIT's wall clock, so
+    // "server newer" answers "did the server write after I made this edit?"
+    let local_stamp: Option<String> = state
+        .stamps
+        .get(entity_id)
+        .cloned()
+        .ok_or_else(|| AppError::Other("note guard: stamp capture missing at first sight".into()))?;
     if stamp_newer(&server.updated_at, &local_stamp) {
         return Ok(NotePreflight::YieldAndAdopt(server.clone()));
     }
@@ -191,6 +198,9 @@ struct NoteGuardState {
 enum NotePreflight {
     /// Consume the op WITHOUT a server write; carries the server copy to adopt.
     YieldAndAdopt(ServerNote),
+    /// Consume WITHOUT any row write (an intermediate of an op chain): the
+    /// outer wrapper just marks it done.
+    Consume,
     /// Nothing superseded the op: replay it.
     Replay,
 }
@@ -285,6 +295,12 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                 }
                 ("note", "update") => {
                     match preflight_note_update(conn, client, &mut guard, op.seq, &op.entity_id, &payload).await? {
+                        NotePreflight::Consume => {
+                            // intermediate of an op chain: consumed without any
+                            // row write or server write (the outer wrapper does
+                            // mark_done + pushed)
+                            Ok(())
+                        }
                         NotePreflight::YieldAndAdopt(server) => {
                             // Consume + converge: adopt the server's verbatim copy,
                             // never PUT (clobber report 2026-12-11: a queued stale
@@ -1497,6 +1513,52 @@ mod tests {
         let after = checklists::get_checklist(&conn, "l1").unwrap().unwrap();
         assert_eq!(after.title, "Fresh Envelope");
         assert_eq!(after.category, "Work");
+    }
+
+    #[tokio::test]
+    async fn note_update_final_op_uses_its_own_edit_clock_despite_an_earlier_adoption() {
+        // kimi closure-2 HIGH: an intermediate op's adopt_server RESTAMPS the
+        // row to the server's then-current stamp; the final op's compare must
+        // use ITS OWN edit clock captured BEFORE any adoption of this cycle.
+        // Scenario: edits A@10:55 then B@11:01 (row stamp = 11:01); the server
+        // writes 11:00:30 (S0 -> S1 across the two GETs, another device racing
+        // between ops). Expected: A consumed (intermediate), B REPLAYS (its
+        // 11:01 edit clock beats 11:00:30) — without the first-sight capture,
+        // B would read the adopted 11:00 stamp and wrongly yield.
+        let s = MockServer::start().await;
+        let seq = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seq2 = std::sync::Arc::clone(&seq);
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(move |_req: &_| {
+                let n = seq2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // first GET: S0 = "2026-12-15T11:00:00.000Z"; later GETs: S1 = "…11:00:30.000Z"
+                let updated = if n == 0 { "2026-12-15T11:00:00.000Z" } else { "2026-12-15T11:00:30.000Z" };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "notes": [{"id":"n1","uuid":"n1","title":"T","content":"phone edit","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":updated,"owner":"u"}]
+                }))
+            })
+            .mount(&s).await;
+        Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "success": true,
+                "data": {"id":"n1","title":"T","content":"edit-B","category":"Home","createdAt":"2026-12-15T10:00:00.000Z","updatedAt":"2026-12-15T11:02:00.000Z","owner":"u"}
+            })))
+            .expect(1)
+            .mount(&s).await;
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','T','edit-B','Home','2026-12-15T10:00:00.000Z','2026-12-15T11:01:00.000+00:00',1)",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"edit-A", "category":"Home"})).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id": "n1", "title":"T", "content":"edit-B", "category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 2); // A consumed (adopt), B REPLAYED and PUT
+        let after = notes::get(&conn, "n1").unwrap().unwrap();
+        assert_eq!(after.content, "edit-B"); // the FINAL edit survived the race
+        assert!(!after.dirty);
     }
 
     #[tokio::test]

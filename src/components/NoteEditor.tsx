@@ -44,8 +44,12 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
   // reload gate compares the live row's stamp against it (null = pre-DTO state)
   const loadedStampRef = useRef<string | null>(null);
   // the content the sync gate just reloaded from the server (consumed once by
-  // the injections effect — a marker, not state)
+  // the injections effect — a marker, not state), VALIDATED against the value
+  // the gate committed: a keystroke between reset and the injection effect
+  // changes the value past the marker's expectation → the injection discards
+  // itself instead of overwriting the keystroke (closure-2 HIGH fix)
   const reloadContentRef = useRef<string | null>(null);
+  const reloadExpectedRef = useRef<string | null>(null);
   const [audioPath, setAudioPath] = useState<string | null>(null);
   const [audioDur, setAudioDur] = useState<number | null>(null);
   // Markdown mode (P2 task 3): isMarkdownMode swaps the visual TipTap surface
@@ -96,9 +100,16 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
       if (!loadedId) return;
       if (autosave.isPending()) return; // never yank an armed/in-flight edit
       const row: NoteDto | null = await api.getNote(loadedId);
-      if (cancelled || !row) return;
+      // re-check AFTER the fetch: the user may have armed an edit while the
+      // row was in flight (keystrokes during the sync must never be yanked)
+      if (cancelled || autosave.isPending()) return;
+      if (!row) return;
       if (row.updatedAt && row.updatedAt !== loadedStampRef.current) {
         loadedStampRef.current = row.updatedAt;
+        // the injected content must still MATCH what this gate committed — a
+        // keystroke between reset and the injection effect invalidates the
+        // marker (closure-2 HIGH: stale-marker overwrite of a typed char)
+        reloadExpectedRef.current = row.content;
         reloadContentRef.current = row.content; // the injection effect consumes it
         autosave.reset({ title: row.title, content: row.content, category: row.category });
       }
@@ -161,6 +172,13 @@ export default function NoteEditor({ noteId, onRetranscribe }: { noteId: string;
     if (!editor || !loadedId) return;
     const raw = reloadContentRef.current;
     if (!raw) return; // only after a genuine remote reload
+    // marker validation: the gate's committed value must be UNCHANGED — a user
+    // keystroke that landed in the reset→effect window invalidates the marker
+    if (autosave.value?.content !== reloadExpectedRef.current) {
+      reloadContentRef.current = null;
+      reloadExpectedRef.current = null;
+      return; // stale marker: the user's newer edit owns the surface
+    }
     const html = isLegacyHtmlDoc(raw) ? raw : convertMarkdownToHtml(raw);
     if (editor.getHTML() !== html) editor.commands.setContent(html, false);
     reloadContentRef.current = null; // consume once
