@@ -1,45 +1,38 @@
-/* jotty·desktop — dark theme faithful to jotty·page (.dark tokens from
-   upstream app/_styles/themes/colors.css: background 14 24 64, secondary
-   76 22 132, primary 157 95 254, foreground 249 249 249, muted-fg
-   163 156 175, border 38 47 63, destructive 239 68 68). */
+
 :root {
   --bg: #0e1840;
-  --panel: #131c46;            /* cards / modal surface: bg + subtle lift */
-  --row: #1d1a55;              /* item rows: secondary purple blended over bg */
+  --panel: #131c46;            
+  --row: #1d1a55;              
   --row-hover: #2c256d;
-  --secondary: #4c1684;        /* background-secondary (chips, strong fills) */
+  --secondary: #4c1684;        
   --fg: #f9f9f9;
   --muted: #a39caf;
   --accent: #9d5ffe;
   --accent-hover: #8f4df2;
   --accent-soft: rgba(157, 95, 254, 0.16);
-  --accent-text: #c9aef7;      /* accent-tinted text (chips, categories, headings) */
+  --accent-text: #c9aef7;      
   --accent-strong-text: #cdb2fc;
-  --accent-contrast: #fff;     /* text ON accent-soft tints (rider c: dark blocks keep white) */
-  --panel-input: rgba(13, 24, 65, 0.6);   /* input surface (bg-tinted glass) */
-  --badge-surface: rgba(13, 24, 65, 0.92);/* sync badge pill */
-  --code-bg: #0a1233;          /* tiptap pre blocks */
-  --child-row: rgba(29, 26, 85, 0.55);    /* nested checklist rows */
+  --accent-contrast: #fff;     
+  --panel-input: rgba(13, 24, 65, 0.6);   
+  --badge-surface: rgba(13, 24, 65, 0.92);
+  --code-bg: #0a1233;          
+  --child-row: rgba(29, 26, 85, 0.55);    
   --border: #262f3f;
   --border-soft: #22254e;
   --danger: #ef4444;
   --green: #22c55f;
   --amber: #ebb355;
   --radius: 10px;
-  /* tier A (ux polish): layered-surface + elevation tokens. --surface is a
-     NEUTRAL card layer (not --panel's jotty-purple mirror); popovers/modals/
-     kanban cards read it so every theme gets one shared elevation stack. */
+  
   --surface: #1b2233;
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow-2: 0 12px 32px rgba(0, 0, 0, 0.5);
-  /* tier B S2 — motion tokens */
+  
   --motion-fast: 120ms;
   --motion-med: 180ms;
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
 }
 
-/* light theme (web preference mirror: preferredTheme light|dark|system).
-   Upstream light values: background 249 249 249, fg dark, same violet accent. */
 #app[data-theme='light'] {
   --bg: #f4f2fb;
   --panel: #ffffff;
@@ -53,34 +46,32 @@
   --accent-soft: rgba(124, 58, 237, 0.14);
   --border: #e3ddf5;
   --border-soft: #e6e1f4;
-  --accent-contrast: #1b1b1f;  /* rider c: dark ink on the LIGHT tint chip */
+  --accent-contrast: #1b1b1f;  
   --danger: #dc2626;
   --green: #16a34a;
   --amber: #b45309;
   --surface: #ffffff;
 }
 
-/* rwmarkable-dark (site theme mirror, ported from upstream colors.css):
-   dark slate + BLUE primary — matches sites running the rwMarkable scheme. */
 #app[data-theme='rwmarkable-dark'] {
-  --bg: #111827;               /* background 17 24 39 */
-  --panel: #161f31;            /* card = bg + subtle lift (site cards sit on bg + border) */
-  --row: #1f2937;              /* background-secondary 31 41 55 */
+  --bg: #111827;               
+  --panel: #161f31;            
+  --row: #1f2937;              
   --row-hover: #273141;
-  --secondary: #1f2937;        /* chips / strong fills */
-  --fg: #f3f4f6;               /* foreground 243 244 246 */
-  --muted: #9ca3af;            /* muted-foreground 156 163 175 */
-  --accent: #3b82f6;           /* primary 59 130 246 */
+  --secondary: #1f2937;        
+  --fg: #f3f4f6;               
+  --muted: #9ca3af;            
+  --accent: #3b82f6;           
   --accent-hover: #2563eb;
   --accent-soft: rgba(59, 130, 246, 0.16);
-  --border: #262f3f;           /* border/input 38 47 63 */
+  --border: #262f3f;           
   --border-soft: #262f3f;
   --danger: #ef4444;
   --green: #22c55f;
   --amber: #f59e0b;
-  --accent-text: #93c5fd;      /* blue-300: accent-tinted text on dark slate */
+  --accent-text: #93c5fd;      
   --accent-strong-text: #bfdbfe;
-  --accent-contrast: #fff;     /* rider c: white ink on the dark tint chip */
+  --accent-contrast: #fff;     
   --panel-input: rgba(31, 41, 55, 0.6);
   --badge-surface: rgba(17, 24, 39, 0.92);
   --code-bg: #0b1220;
@@ -102,7 +93,7 @@ body {
 ::-webkit-scrollbar-track { background: transparent; }
 
 h2 {
-  font-size: 10.5px; /* R2 (T2-review): L2's unrealized half — 12px → 10.5px + looser tracking */
+  font-size: 10.5px; 
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.09em;
@@ -132,15 +123,6 @@ button {
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 button:hover { background: var(--row-hover); border-color: var(--border-soft); }
 
-/* tier B S2 — motion: compositor-friendly transitions only (opacity/transform/
-   shadow/colors; layout properties are fence-banned). Menus/modals are always
-   mounted on open in this app (JSX-conditional), so the transition acts on
-   MOUNT-STYLE the browser can't interpolate — the visible effect is a fast
-   fade of the backdrop + color/softening of surfaces, and hover/focus states
-   gain the smooth timing. This is the R-B2 ruling: NO new mount-animation
-   machinery in WebKitGTK; the probe verifies menus/modals still position.
-   (The rule sits above every rule whose surfaces it names — the first
-   substring occurrence of each selector is what the static fences read.) */
 .modal, .drawer { transition: opacity var(--motion-med) var(--ease-out), transform var(--motion-med) var(--ease-out); }
 button.primary, .modal > button, .modal-body > button, .connect-form > button {
   background: var(--accent);
@@ -149,9 +131,7 @@ button.primary, .modal > button, .modal-body > button, .connect-form > button {
   font-weight: 600;
 }
 button.primary:hover, .modal > button:hover, .modal-body > button:hover, .connect-form > button:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-/* tier B S4 — onboarding/connect: hierarchy pass, logic untouched (the wrapper
-   de-nests the cluster from .modal-body — its accent selector list above gains
-   .connect-form > button so the Connect button keeps the accent fill). */
+
 .connect-form { display: flex; flex-direction: column; gap: 10px; max-width: 340px; margin: 0 auto; }
 .connect-form .error { margin-top: 2px; }
 
@@ -168,7 +148,6 @@ input, .modal label input {
 input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 input::placeholder { color: var(--muted); }
 
-/* ---------- shell ---------- */
 #app { display: grid; grid-template-columns: 300px 1fr; height: 100vh; background: var(--bg); }
 #app > p { grid-column: 1 / -1; place-self: center; color: var(--muted); font-size: 15px; }
 #app > main {
@@ -179,8 +158,7 @@ input::placeholder { color: var(--muted); }
   overflow: auto;
   align-content: start;
 }
-/* open editor/view = the wall is unmounted; give the fixed back button a clear
-   strip so it never overlays editor/view controls (probe-checked at 1280+412) */
+
 #app > main:not(.list-only) {
   padding-top: 54px;
 }
@@ -193,15 +171,10 @@ input::placeholder { color: var(--muted); }
   max-height: calc(100vh - 32px);
 }
 #app > main > section h2 { margin-bottom: 8px; }
-/* tier A: panels get a rest shadow (one elevation step above --bg) */
+
 #app > main > section, #note-editor { box-shadow: var(--shadow-1); }
 .section-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
-/* tier A T3-review F2: "New checklist" was CLIPPED at the narrow desktop list
-   rail (nowrap min-content 359px > ~314px inner head width) — the wrap
-   fallback used to live only in the <=700px phone media query, but the
-   desktop 3-pane rail gets just as narrow. Generalized to all widths (carried
-   by the base .section-head above): the .head-actions GROUP wraps as a unit
-   (NoteList parity), button labels never wrap mid-text (nowrap on .new-btn). */
+
 .head-actions { flex-wrap: wrap; min-width: 0; }
 .new-btn {
   font-size: 12px;
@@ -210,21 +183,12 @@ input::placeholder { color: var(--muted); }
   border-color: transparent;
   color: var(--accent-strong-text);
   font-weight: 600;
-  /* tier A task 3: "New board"/"New checklist" wrapped to two lines at 12px
-     inside the section-head — keep each button on one line and give its
-     inline icon the spacing. (Base .new-btn rule so every usage renders the
-     same: the checklist section-head carries the buttons directly.) */
+  
   white-space: nowrap;
 }
 .new-btn svg { margin-right: 4px; }
 .new-btn:hover { background: var(--accent); border-color: var(--accent); color: #fff; }
 
-/* ---------- sidebar ----------
-   300px rail (2026-12-11 UX ask): the cramped 240px column was narrower than
-   the section-toggle buttons' natural width, so the scroll region grew a
-   horizontal bar; visible scrollbar chrome is hidden on BOTH engine families
-   (Chromium-family webviews need the ::-webkit-scrollbar pseudo, WebKitGTK
-   takes scrollbar-width) while overflow-y stays for wheel scrolling. */
 #sidebar {
   display: flex;
   flex-direction: column;
@@ -251,7 +215,7 @@ input::placeholder { color: var(--muted); }
   background: var(--accent);
   box-shadow: 0 0 10px var(--accent-soft);
 }
-/* custom instance logo replaces the default square */
+
 #sidebar .brand:has(.brand-icon)::before { display: none; }
 #sidebar .brand-icon {
   width: 20px;
@@ -298,8 +262,7 @@ input::placeholder { color: var(--muted); }
   border-color: transparent;
 }
 #sidebar li:hover { background: var(--row-hover); color: var(--fg); }
-/* R1 (T1-review): selected rows read as the tint — full accent lives on the
-   .sec-toggle.selected CONTROL (a control, not a row). */
+
 #sidebar li.selected { background: var(--accent-soft); color: var(--accent-strong-text); }
 li.selected .count { color: var(--accent-strong-text); }
 .count {
@@ -314,16 +277,8 @@ li.selected .count { color: var(--accent-strong-text); }
 #sidebar .sidebar-actions { display: flex; gap: 8px; margin-top: auto; padding-top: 12px; }
 #sidebar .sidebar-actions button { flex: 1; font-size: 13px; }
 
-/* ---------- card wall (notes / checklists main view, v0.27.0) ----------
-   Upstream card mode: notes = react-masonry-css ({default:3, 1600:4, 1280:2,
-   768:1} net), checklists = uniform grid (grid-cols-1 sm:2 lg:3 xl:4).
-   Client: CSS multi-column masonry (no new dependency) + the same grid.
-   Column order flows DOWN each column (CSS multicol) — disclosed in the
-   spec (§3.2); upstream round-robins. Look is the contract, not item order. */
 #notes ul, #checklists ul { list-style: none; padding: 0; margin: 0; }
-/* Notes wall sideways gap 14 -> 18px (2026-12-11 "very squish" follow-up);
-   vertical separation comes from the #notes li margin below — CSS multicol
-   has no row-gap property. */
+
 #notes ul {
   column-gap: 18px;
   column-count: 3;
@@ -364,7 +319,7 @@ li.selected .count { color: var(--accent-strong-text); }
   border-radius: 10px;
   cursor: pointer;
   position: relative;
-  break-inside: avoid; /* masonry column guard */
+  break-inside: avoid; 
   transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
 }
 #notes li:hover, #checklists li:hover {
@@ -372,15 +327,11 @@ li.selected .count { color: var(--accent-strong-text); }
   border-color: var(--accent);
   box-shadow: var(--shadow-1);
 }
-/* Vertical separation is NOTES-ONLY: #notes ul is CSS multicol, which has no
-   row-gap — without a card margin the stacked cards sit border-to-border
-   (2026-12-11 "very squish" report). The checklists wall is a grid whose
-   gap already spaces both axes; a shared margin would double-space it. */
+
 #notes li {
   margin-bottom: 14px;
 }
-/* selected-row rules (line 325 block + li.selected .chip) STAY untouched —
-   byte-frozen rider-c fence; a selected row can no longer paint (full swap). */
+
 #notes li.selected, #checklists li.selected {
   background: var(--accent-soft);
   border-color: var(--border-soft);
@@ -398,17 +349,17 @@ li.selected .count { color: var(--accent-strong-text); }
   min-width: 0;
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2; /* upstream line-clamp-2 */
+  -webkit-line-clamp: 2; 
   overflow: hidden;
 }
 .card-body { min-width: 0; }
 .card-body .row-snippet {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4; /* upstream content preview cap */
+  -webkit-line-clamp: 4; 
   overflow: hidden;
   min-width: 0;
-  white-space: normal;   /* was nowrap+ellipsis in the row layout */
+  white-space: normal;   
   color: var(--muted);
   font-size: 13px;
   line-height: 1.45;
@@ -423,16 +374,15 @@ li.selected .count { color: var(--accent-strong-text); }
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-/* Row meta line (spec L7): snippet + relative age. Typography rides T1's
-   .meta-line class (muted 11.5px tabular-nums) via className="row-meta meta-line". */
+
 .row-meta {
-  flex-basis: 100%; /* full row → wraps to its own second line */
+  flex-basis: 100%; 
   display: flex;
   align-items: baseline;
   gap: 6px;
   overflow: hidden;
 }
-/* R4 (T2-review): the age right-aligns (Linear parity) — last meta child */
+
 .row-age {
   margin-left: auto;
   flex-shrink: 0;
@@ -450,7 +400,7 @@ li.selected .count { color: var(--accent-strong-text); }
 }
 li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft); }
 .board-chip { color: var(--accent-text); }
-/* per-row delete affordance (portal SidebarItem ⋯ opacity-40→hover pattern) */
+
 .row-del {
   flex-shrink: 0;
   opacity: 0.4;
@@ -465,10 +415,9 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 }
 #notes li:hover .row-del, #checklists li:hover .row-del, #checklist-view li:hover .row-del, .row-del:focus-visible { opacity: 1; }
 .row-del:hover { color: var(--danger); background: rgba(239, 68, 68, 0.12); }
-/* tier A: row-metadata line (note meta task) — muted, compact, tabular digits */
+
 .meta-line { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
 
-/* ---------- checklist view ---------- */
 #checklist-view { display: flex; flex-direction: column; gap: 8px; }
 #checklist-head { display: flex; flex-direction: column; gap: 6px; margin-bottom: 4px; }
 #checklist-head .cl-title {
@@ -482,10 +431,7 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   padding: 2px 0 8px;
 }
 #checklist-head .cl-title:focus { box-shadow: none; border-bottom-color: var(--accent); }
-/* T4 (L5): the category input + Save button die on the checklist view —
-   instant-apply via the site-style Dropdown (the commit IS the selection).
-   Compact chip-sized trigger; menu width follows its trigger (base rule). (Fallback mode keeps
-   .cl-category — the rule stays for the offline/empty-tree input.) */
+
 .cl-meta-row { display: flex; align-items: center; gap: 8px; }
 .cl-meta-row .cl-cat-dd { flex: 0 1 auto; min-width: 140px; max-width: 240px; }
 .cl-meta-row .cl-cat-dd .jotty-dropdown-button {
@@ -527,12 +473,10 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   cursor: pointer;
   flex-shrink: 0;
 }
-/* R7 (T4-review M-4): the strike scopes to the item's OWN row-line — an open
-   child nested in a done parent renders attached there, and keeps normal text. */
+
 #checklist-view li.completed-item > .row-line .item-text { text-decoration: line-through; color: var(--muted); }
 #checklist-view .item-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* click-to-edit: the rename input overlays the row text (transparent until
-   focus); rename semantics unchanged — onChange still fires per keystroke. */
+
 #checklist-view .row-line input:not([type='checkbox']) {
   position: absolute;
   left: 34px;
@@ -554,30 +498,20 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   flex-shrink: 0;
 }
 #checklist-view .row-line button:hover { color: var(--danger); background: rgba(239, 68, 68, 0.12); border: none; }
-/* T4 (L8): the add pair moves ABOVE the list (Things/Todoist pattern) inside
-   .cl-add-row — input flex-fills, the Add button stays inline and never
-   stretches: it keeps the old "#checklist-view > button { align-self:
-   flex-start }" job via the row's button rule. */
+
 .cl-add-row { display: flex; align-items: center; gap: 8px; }
 .cl-add-row input { flex: 1; min-width: 0; }
 .cl-add-row button { align-self: flex-start; white-space: nowrap; }
-/* T4 (L5, plain lists): header progress — pure-CSS 4px bar; fill carries the
-   wire ratio. Display-only: counts COUNT nested children (COUNT(*) over
-   checklist_items), never re-derived client-side (T3-review F6). */
-.cl-progress { /* T4-review F-1: column child — default stretch, NOT flex-basis:100% (measured 18px vs the spec 4px, text shrank to a 3px sliver) */
+
+.cl-progress { 
   height: 4px; border-radius: 2px; background: var(--border-soft); overflow: hidden; }
 .cl-progress-fill { height: 100%; border-radius: 2px; background: var(--accent); }
-/* T4 (L8): display-only completed group divider — rides the h3 small-caps
-   style; the wrapper sits inside the ul (a flex column), so flatten its
-   margins. */
+
 .completed-group { border-top: 1px solid var(--border-soft); padding-top: 10px; }
 .completed-group h3 { margin: 0; }
-/* T4-review F-1: the header meta line is a FLEX-COLUMN child — .row-meta's flex-ROW
-   idioms misfire in this column (flex-basis:100% claims HEIGHT here; row/row-meta
-   overflow:hidden lets the column shrink the n/m text to a clipped sliver). */
+
 #checklist-head .row-meta { flex-basis: auto; flex-shrink: 0; }
 
-/* ---------- note editor ---------- */
 #note-editor {
   display: flex;
   flex-direction: column;
@@ -636,7 +570,7 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   color: var(--fg);
   white-space: pre;
 }
-/* lowlight (highlight.js) token colors — GitHub-dark-ish, tuned to this app's palette */
+
 #note-editor .tiptap pre code .hljs-keyword, #note-editor .tiptap pre code .hljs-selector-tag, #note-editor .tiptap pre code .hljs-literal, #note-editor .tiptap pre code .hljs-section { color: #ff7b72; }
 #note-editor .tiptap pre code .hljs-string, #note-editor .tiptap pre code .hljs-attr, #note-editor .tiptap pre code .hljs-addition { color: #a5d6ff; }
 #note-editor .tiptap pre code .hljs-title, #note-editor .tiptap pre code .hljs-name, #note-editor .tiptap pre code .hljs-function { color: #d2a8ff; }
@@ -647,7 +581,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 #note-editor .tiptap pre code .hljs-emphasis { font-style: italic; }
 #note-editor .tiptap pre code .hljs-strong { font-weight: 600; }
 
-/* code language picker (toolbar, portal parity P1 — moved out of the editor foot) */
 .edt-codelang { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .edt-codelang .jotty-dropdown { min-width: 170px; }
 .edt-codelang .jotty-dropdown-button { padding: 5px 10px; font-size: 12px; }
@@ -656,7 +589,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 #note-editor .tiptap ul { padding-left: 1.3em; }
 #saving { color: var(--amber); font-size: 12px; align-self: flex-end; }
 
-/* ---------- markdown mode (P2 task 3) ---------- */
 .edt-mode { display: inline-flex; align-items: center; gap: 2px; margin-right: 6px; padding: 2px; border: 1px solid var(--border); border-radius: 6px; }
 .edt-mode .edt-btn { height: 24px; min-width: 0; font-size: 12px; padding: 0 8px; border-radius: 4px; }
 .edt-preview-btn { font-size: 12px; color: var(--muted); }
@@ -676,9 +608,7 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .md-preview { min-height: 55vh; padding: 4px 2px; line-height: 1.6; }
 #note-editor .md-preview h1, #note-editor .md-preview h2, #note-editor .md-preview h3 { color: var(--accent-strong-text); margin: 0.7em 0 0.3em; }
 #note-editor .md-preview a { color: var(--accent); }
-/* File/video attachment link cards (P3 task 5 — portal UnifiedMarkdownRenderer
-   a-override :213-216 parity: [📎 name](url) / [🎥 name](url) links render as
-   attachment cards; the class is applied by the preview walk). */
+
 #note-editor .md-preview a.file-attachment-link {
   display: inline-flex;
   align-items: center;
@@ -701,7 +631,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 #note-editor .md-preview code { background: var(--accent-soft); border-radius: 4px; padding: 1px 5px; font-size: 13px; }
 #note-editor .md-preview pre code { background: none; padding: 0; }
 
-/* overlay token colors — same palette as .tiptap pre code above */
 #note-editor .md-editor-overlay .hljs-section { color: #ff7b72; }
 #note-editor .md-editor-overlay .hljs-bullet { color: #79c0ff; }
 #note-editor .md-editor-overlay .hljs-quote { color: #8b949e; }
@@ -710,7 +639,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 #note-editor .md-editor-overlay .hljs-strong { font-weight: 600; }
 #note-editor .md-editor-overlay .hljs-emphasis { font-style: italic; }
 
-/* editor toolbar (portal parity P1) */
 .edt-toolbar { display: flex; align-items: center; gap: 2px; padding: 4px 8px; background: var(--bg); border-bottom: 1px solid var(--border); border-radius: 8px 8px 0 0; flex-wrap: wrap; }
 .edt-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 28px; border: none; background: transparent; color: var(--fg); border-radius: 5px; cursor: pointer; font-size: 13px; padding: 0 6px; }
 .edt-btn:hover { background: var(--accent-soft); }
@@ -718,15 +646,13 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .edt-btn:disabled { opacity: .4; cursor: default; }
 .edt-sep { width: 1px; height: 18px; background: var(--border); margin: 0 4px; }
 
-/* text-color dropdown (portal parity P1) — site-style Dropdown with swatch chips */
 .edt-color-dd { min-width: 120px; }
 .edt-color-dd .jotty-dropdown-button { padding: 5px 10px; font-size: 12px; }
 .edt-color-dd .jotty-dropdown-menu { right: auto; left: 0; min-width: 150px; }
-/* square-ish color chips (the theme picker's swatches stay round) */
+
 .jotty-dropdown-swatch.edt-swatch { width: 14px; height: 14px; border-radius: 4px; }
 .jotty-dropdown-button:disabled { opacity: .4; cursor: default; }
 
-/* selection bubble menu (portal parity P1) */
 .edt-bubble {
   position: fixed;
   z-index: 60;
@@ -757,7 +683,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .edt-bubble button:hover { background: var(--accent-soft); }
 .edt-bubble button.active { background: var(--accent-soft); color: var(--accent); }
 
-/* table context toolbar (portal parity P1) — fixed bar above the active table */
 .edt-tablebar {
   position: fixed;
   z-index: 60;
@@ -788,7 +713,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .edt-tablebar button:hover { background: var(--accent-soft); }
 .edt-tablebar button.active { background: var(--accent-soft); color: var(--accent); }
 
-/* slash commands menu (portal parity P1) */
 .edt-slash-menu {
   position: fixed;
   z-index: 60;
@@ -825,7 +749,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .edt-slash-title { font-weight: 600; }
 .edt-slash-hint { color: var(--muted); font-size: 11px; white-space: nowrap; }
 
-/* ---------- sync badge ---------- */
 #sync-badge {
   position: fixed;
   bottom: 12px;
@@ -852,7 +775,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 }
 #sync-badge .update-chip:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 
-/* settings: self-update */
 .updater {
   display: flex;
   flex-direction: column;
@@ -883,8 +805,7 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* unscoped stale chip base — BrainView and the sync badge share only the amber
-   colour. Badge-specific opacity/max-width/ellipsis stay in the scoped rule below. */
+
 .sync-stale {
   color: var(--amber, currentColor);
 }
@@ -1017,10 +938,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   overflow: hidden;
 }
 
-/* REAL-ENGINE pin (WebKitGTK probe): main is a grid container whose row sizes to
-   content (align-content:start), so the bare height:100% above resolves to auto
-   and the brain view collapses to ~112px — the graph canvas rendered a 1168x53
-   sliver. Pin the section height budget (100vh minus main's 16px+16px padding). */
 #app > main > .brain-view {
   height: calc(100vh - 32px);
 }
@@ -1065,7 +982,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   color: var(--muted);
 }
 
-/* brain chrome: inspector + legend + entries */
 .brain-inspector {
   position: absolute;
   right: 12px;
@@ -1238,7 +1154,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   border-radius: 2px;
 }
 
-/* drawer brain row mirrors sidebar action rows */
 .brn-row {
   display: inline-flex;
   align-items: center;
@@ -1249,7 +1164,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   color: var(--accent-text);
 }
 
-/* note/checklist header brain buttons */
 .edt-brain-btn,
 .clv-brain-btn {
   display: inline-flex;
@@ -1269,7 +1183,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   color: var(--accent-text);
 }
 
-/* header layout helpers */
 .note-head {
   display: flex;
   justify-content: flex-end;
@@ -1284,8 +1197,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   flex: 1;
 }
 
-/* waiting-to-transcribe chip (2026-09-30 offline-voice run): OUTSIDE the sync
-   footer (a child failure there unmounted the whole bar) — same bar look. */
 .voice-pending-chip {
   position: fixed;
   bottom: 12px;
@@ -1306,7 +1217,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   cursor: pointer;
 }
 
-/* ---------- jotty-site-style dropdown (theme picker) ---------- */
 .jotty-dropdown { position: relative; }
 .jotty-dropdown-button {
   width: 100%;
@@ -1358,9 +1268,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .jotty-dropdown-option:hover, .jotty-dropdown-option.selected { background: var(--row-hover); }
 .jotty-dropdown-swatch { width: 12px; height: 12px; border-radius: 50%; border: 1px solid; flex: 0 0 auto; }
 
-/* DateDropdown (v0.22.2 — WebKitGTK date-popup eradication): reuses the
- * .jotty-dropdown shell above; adds the calendar grid. Whole-month view,
- * no scrolling (the .jotty-dropdown-menu max-height is overridden here). */
 .jotty-date-menu { max-height: none; overflow: visible; padding: 8px; }
 .jotty-date-header {
   display: flex;
@@ -1417,7 +1324,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 }
 .jotty-date-actions button:hover { background: var(--row-hover); border-color: var(--accent); }
 
-/* ---------- modals ---------- */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -1425,13 +1331,11 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   backdrop-filter: blur(3px);
   display: grid;
   place-items: center;
-  /* P2 task 4: 70 — above every editor overlay (bubble pill, slash popup,
-     dropdowns) so the link prompt never stacks under one. */
+  
   z-index: 70;
   transition: opacity var(--motion-med) var(--ease-out);
 }
-/* PromptModal card (P2 task 4): narrower prompt-style dialog, same token
-   family as .modal (panel surface, soft border) with the tighter 8px radius. */
+
 .modal-card {
   width: min(420px, calc(100vw - 48px));
   max-width: 420px;
@@ -1451,8 +1355,7 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .prompt-actions .danger { background: var(--danger); border-color: var(--danger); color: #fff; }
 .prompt-actions .danger:hover { filter: brightness(1.08); }
 .prompt-actions button { min-width: 84px; }
-/* TableInsertModal (P2 task 5): rows/cols grid inputs + the header-row
-   toggle, same card family as PromptModal (.modal-card). Tokens only. */
+
 .table-insert-grid { display: flex; gap: 12px; }
 .table-insert-grid label {
   display: flex;
@@ -1475,7 +1378,7 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: min(76vh, 640px); /* L9 (task 5): scrolls internally, never floats past the viewport */
+  max-height: min(76vh, 640px); 
   overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--border-soft);
@@ -1483,13 +1386,9 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   padding: 20px;
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5);
 }
-/* L9 (task 5): the scroll region is the modal BODY — the h2 stays pinned on
-   the modal surface while the sections scroll under it (min-height 0 lets the
-   flex column shrink the body instead of the header). */
+
 .modal-body {
-  /* T5-review I-2: the modal used to be an implicit stacked column — the body wrapper
-     needs the column + gap or the top cluster (url → label → buttons) goes flush and
-     section gaps lose the 10px rhythm (probe-measured 341→355 etc.). */
+  
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1527,10 +1426,7 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   padding: 3px 9px;
   flex-shrink: 0;
 }
-/* tier B S1 — unified command bar (replaces the search palette; rides the
-   shared .modal shell = width/max-height/transitions from T1 for free).
-   overflow-y keeps the palette's scroll (its .modal ul rule retired with it:
-   rows are flat buttons now, no ul). */
+
 .command-bar { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; }
 .command-row { display: flex; align-items: center; gap: 8px; text-align: left; }
 .command-row.active { background: var(--accent-soft); }
@@ -1539,8 +1435,7 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .voice-toggle { display: flex; gap: 6px; margin: 8px 0; }
 .voice-toggle .selected { background: var(--accent); color: #fff; }
 .voice-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-/* 2026-09-30 field reports: these rode the UNDEFINED --primary var (fallback =
-   purple literal), keeping purple under every theme; --accent is the token */
+
 .voice-actions .primary { background: var(--accent); color: #fff; }
 .voice-hint { color: var(--muted-fg, #a39caf); font-size: 0.9em; }
 .head-actions { display: flex; gap: 6px; align-items: center; }
@@ -1549,29 +1444,24 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .ai-settings h3 { margin: 4px 0; font-size: 1em; }
 .voice-panel { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
 .voice-duration { color: var(--muted-fg, #a39caf); font-size: 0.9em; }
-/* voice note → kanban board preview (rows live inside .voice-modal) */
+
 .board-preview { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 0; }
 .board-preview h3 { margin: 0; font-size: 1em; }
 .board-task-row { display: flex; gap: 6px; align-items: center; }
 .board-task-row input { flex: 1 1 auto; min-width: 0; }
 .board-task-row button { flex: 0 0 auto; }
-/* voice note → appointment panel (appointments Task 8; additive, mirrors .board-preview) */
+
 .appt-panel { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 0; }
 .appt-panel h3 { margin: 0; font-size: 1em; }
 .appt-panel input[type='date'],
 .appt-panel input[type='time'] { flex: 0 0 auto; width: auto; }
 
-/* ---------- kanban board ---------- */
 .kanban-board { display: flex; gap: 10px; align-items: flex-start; padding-bottom: 8px; position: relative; min-height: 200px; }
 .kanban-col { flex: 0 0 auto; width: 260px; display: flex; flex-direction: column; gap: 8px; background: var(--panel); border: 1px solid var(--border-soft); border-radius: 10px; padding: 10px; }
 .kanban-col-head { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); position: relative; }
 .kanban-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); flex: 0 0 auto; }
 .kanban-count { margin-left: auto; background: var(--panel-input); border-radius: 8px; padding: 0 6px; font-size: 11px; }
-/* .kanban-card sits ABOVE .kanban-cards on purpose: voiceTheme's RULE()
-   helper returns the FIRST substring occurrence, and '.kanban-card' is a
-   substring of '.kanban-cards' — the card rule must come first so the
-   static fence reads the card's own block. The two selectors are disjoint
-   (cards are CHILDREN of the wrap), so the order is behaviorally neutral. */
+
 .kanban-card { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; position: relative; background: var(--surface); box-shadow: var(--shadow-1); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; cursor: grab; font-size: 14px; transition: background-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out); }
 .kanban-cards { display: flex; flex-direction: column; gap: 6px; }
 .kanban-card.completed-item .kanban-card-text { text-decoration: line-through; opacity: 0.65; }
@@ -1592,25 +1482,22 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .kanban-date-edit input[type="date"] { width: 100%; padding: 6px 8px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; font-size: 13.5px; }
 .kanban-date-edit button { background: transparent; border: none; text-align: left; padding: 7px 4px; border-radius: 0; font-size: 13.5px; }
 .kanban-date-edit button:hover { background: var(--row-hover); }
-/* Appointments T7: reminder chip dims once notified; inline editor mirrors
-   kanban-date-edit. */
+
 .kanban-reminder.notified { opacity: .5; }
 .kanban-reminder-edit { display: flex; flex-direction: column; gap: 6px; padding: 6px 10px; }
 .kanban-reminder-edit input[type="date"] { width: 100%; padding: 6px 8px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; font-size: 13.5px; }
 .kanban-reminder-edit .jotty-dropdown { width: 100%; }
 .kanban-reminder-hint { color: var(--muted); font-size: 12px; margin: 0; padding: 0 4px; }
-/* the reminder-menu dropdown renders inside the (scroll-clamped) card menu —
-   mirror the code-lang menu clamp so the 100 option rows scroll */ 
+ 
 .kanban-reminder-edit .jotty-dropdown-menu { max-height: 260px; overflow-y: auto; right: auto; left: 0; }
 .kanban-reminder-edit button { background: transparent; border: none; text-align: left; padding: 7px 4px; border-radius: 0; font-size: 13.5px; }
 .kanban-reminder-edit button:hover { background: var(--row-hover); }
 .kanban-backdrop { position: fixed; inset: 0; z-index: 55; background: transparent; }
-/* CAPTUREPIP #23 task 1: shared Repeat preset submenu (both surfaces) —
-   mirrors the kanban-reminder-edit menu stack */
+
 .repeat-preset-menu { display: flex; flex-direction: column; gap: 6px; padding: 6px 10px; }
 .repeat-preset-menu button { background: transparent; border: none; text-align: left; padding: 7px 4px; border-radius: 0; font-size: 13.5px; }
 .repeat-preset-menu button:hover { background: var(--row-hover); }
-/* tier B S3 — board cards: inline edit + pills + ⋯ trigger + css ghost */
+
 .kanban-card-text { flex: 0 1 auto; min-width: 0; overflow-wrap: break-word; cursor: text; }
 .kanban-card > input { flex: 1 1 auto; min-width: 0; }
 .kanban-badge.due-today { color: var(--accent-text); }
@@ -1619,8 +1506,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .kanban-card:hover .kanban-card-menu, .kanban-card-menu:focus-visible { opacity: 1; }
 .kanban-card.dragging { opacity: 0.45; box-shadow: var(--shadow-2); transform: rotate(1.5deg) scale(1.02); }
 
-/* tier B S2 — reduced motion, two layers: the OS preference and the in-app
-   setting (#app[data-reduce-motion="true"] from Settings → Appearance). */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0ms !important; animation: none !important; }
 }
@@ -1629,16 +1514,9 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   animation: none !important;
 }
 
-/* ---------- mobile (phones, e.g. Pixel 9: 412×916 CSS px) ---------- */
-/* Desktop is untouched: everything below applies only at narrow widths.
-   The drawer/backdrop and the menu button are rendered by App at all sizes
-   and shown/hidden here (v0.27.0: the back button moved UP to a base rule —
-   it is the return path at every width now, so nothing to hide here). */
 .menu-btn { display: none; }
 .topbar { display: none; }
 
-/* back button (v0.27.0 full swap): the return path at EVERY width — desktop
-   no longer keeps the list beside the editor. Same treatment the phone had. */
 .back-btn {
   display: inline-flex;
   position: fixed;
@@ -1657,7 +1535,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   #app { grid-template-columns: 1fr; grid-template-rows: auto 1fr; height: 100dvh; }
   #app > p { font-size: 14px; padding: 0 16px; }
 
-  /* sidebar -> off-canvas drawer (opaque: it floats over the list content) */
   #sidebar {
     position: fixed;
     top: 0; bottom: 0; left: 0;
@@ -1703,22 +1580,17 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
     font-size: 17px;
     flex: 0 0 auto;
   }
-  /* single column: topbar row, then list OR editor */
+  
   #app > main { padding: 12px; gap: 12px; grid-row: 2; min-height: 0; }
-  /* v0.27.0: the desktop 54px back-btn strip must NOT leak into the phone column
-     (:not(.list-only) out-specifies this media's #app > main, so source order
-     alone would not do it) — the phone re-asserts its own 12px, back-btn floats
-     over the open editor/view exactly as shipped (probe-checked) */
+  
   #app > main:not(.list-only) { padding-top: 12px; }
-  /* the single child (wall OR editor/view) gets the full column width */
+  
   #app > main > * { min-width: 0; }
   #note-editor, #checklist-view { max-width: 100%; }
 
-  /* touch targets (wrap rides the base .section-head/.head-actions rules now) */
   .new-btn { padding: 8px 10px; }
   li { padding-top: 10px; padding-bottom: 10px; }
 
-  /* card wall collapses (v0.27.0): notes masonry + checklist grid to 1 column */
   #notes ul {
     column-count: 1;
   }
@@ -1726,25 +1598,11 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
     grid-template-columns: 1fr;
   }
 
-  /* keep sync badge clear of Android gesture navigation */
   #sync-badge { bottom: 20px; right: 12px; max-width: calc(100vw - 70px); }
 
-  /* keyboard (v0.31.5): the editor UI wraps the text. After the MainActivity
-     ime() inset fix the webview physically shrinks while the keyboard is
-     open — the editor box must shrink WITH it and scroll its text INSIDE
-     the box (title + toolbar pinned at top, Save pinned at the box bottom),
-     instead of extending under the keyboard with only the outer column
-     scrolling. Scoped to the open editor on phones; the checklist/agenda
-     view + the wall keep their natural-height overflow behavior, and
-     desktop keeps the min-height floors (base rules). */
   #app > main:not(.list-only) { display: flex; flex-direction: column; }
   #note-editor { flex: 1 1 auto; }
-  /* :not([hidden]) keeps the UA hidden display:none winning in markdown mode
-     — an unscoped display:flex here would re-show the TipTap host behind the
-     markdown editor. */
-  /* The chain from the box to the editable is #note-editor > .visual-host >
-     EditorContent's OWN wrapper div > .tiptap — every level must carry the
-     bound or the unmanaged middle div grows to content height again. */
+
   #note-editor .visual-host:not([hidden]) { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
   #note-editor .visual-host:not([hidden]) > div { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
   #note-editor .visual-host .tiptap { min-height: 0; flex: 1 1 auto; }
@@ -1752,23 +1610,13 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   #note-editor .md-editor-stack { min-height: 0; }
   #note-editor .md-preview { min-height: 0; flex: 1 1 auto; overflow-y: auto; }
 
-  /* waiting-to-transcribe chip (2026-09-30): clears the gesture zone the same
-     way; stacks above the sync bar instead of beside it (drawer width) */
   .voice-pending-chip { bottom: 56px; right: 12px; left: auto; max-width: calc(100vw - 70px); }
 
-  /* kanban columns stay readable on phones (board scrolls horizontally) */
   .kanban-col { width: 82vw; max-width: 340px; }
-  /* brain entries are desktop-only: drawer Brain row + header brain buttons */
+  
   .brn-row, .edt-brain-btn, .clv-brain-btn { display: none; }
 }
 
-/* === P3 task 3: diagram renderers, node views, preview shapes =============
-   Tokens only (R: no Tailwind). Covers the R19 preview walk output
-   (.diagram-svg-wrap/.diagram-error-box/.diagram-placeholder), the
-   in-editor NodeViews (.diagram-node-container + actions), the draw.io
-   fullscreen iframe modal (R22) and the lazy excalidraw editor (R21). */
-
-/* --- preview/injected diagram surfaces --- */
 .diagram-svg-wrap {
   display: flex;
   justify-content: center;
@@ -1821,7 +1669,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   font-size: 12px; padding: 2px 8px; cursor: pointer;
 }
 
-/* --- in-editor node views (mermaid/drawio/excalidraw) --- */
 .diagram-node-container {
   position: relative;
   border: 1px solid var(--border);
@@ -1855,7 +1702,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 }
 .diagram-create-row button:hover, .diagram-edit-actions button:hover { border-color: var(--accent); }
 
-/* fullscreen edit modals (draw.io iframe, excalidraw editor) */
 .diagram-modal-fullscreen { align-items: stretch; }
 .diagram-card-fullscreen {
   width: calc(100vw - 24px);
@@ -1875,7 +1721,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .diagram-iframe { flex: 1; width: 100%; height: 100%; border: 0; background: var(--bg); }
 .excalidraw-editor { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 
-/* mermaid edit textarea (portal parity) */
 .diagram-edit-stack { display: flex; flex-direction: column; gap: 12px; }
 .diagram-edit-textarea {
   width: 100%; min-height: 240px; resize: vertical;
@@ -1887,7 +1732,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .diagram-edit-actions-right { display: flex; gap: 8px; }
 .diagram-confirm-card { width: min(360px, calc(100vw - 48px)); }
 
-/* --- callouts (P3, T2 nodes render div[data-type=callout]) --- */
 .callout-wrapper {
   display: flex; gap: 10px; align-items: flex-start;
   border: 1px solid var(--border);
@@ -1906,10 +1750,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .callout-success { border-left-color: #4caf78; }
 .callout-danger { border-left-color: #e95c5c; }
 
-/* === P3 task 4: image size modal + selection resize overlay =============
-   Tokens only (R: no Tailwind). ImageSizeModal rides the shared
-   .modal-backdrop/.modal-card family (z-index 70); the overlay is a
-   floating editor surface like the bubble pill/slash popup (z-index 60). */
 .image-size-preview {
   display: flex;
   justify-content: center;
@@ -1957,7 +1797,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   gap: 8px;
 }
 
-/* selection-driven drag-resize overlay (portal CompactImageResizeOverlay) */
 .image-resize-overlay {
   position: fixed;
   z-index: 60;
@@ -2006,9 +1845,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   touch-action: none;
 }
 
-/* ---------- P3 task 6 toolbar dropdowns (Diagrams / FontFamily / Extra) ---------- */
-/* Reuse the .jotty-dropdown shell; these add the glyph-row / search /    */
-/* scroll affordances (portal Tailwind parity, tokens only).              */
 .edt-dd { display: inline-flex; }
 .edt-dd .jotty-dropdown-button { padding: 0 6px; min-width: 28px; height: 28px; gap: 2px; font-size: 13px; }
 .edt-dd .jotty-dropdown-menu { right: auto; left: 0; min-width: 210px; max-height: 320px; }
@@ -2026,7 +1862,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .edt-font-row { font-size: 13px; padding: 7px 12px; }
 .edt-dd-empty { padding: 14px 12px; text-align: center; color: var(--muted); font-size: 12px; }
 
-/* ---- Appointments agenda (Task 6): sidebar 3rd tab pane + entry rows ---- */
 .agenda-note, .agenda-empty { color: var(--muted); font-size: 13px; }
 .agenda-error { color: var(--danger); font-size: 13px; }
 .agenda-group { margin-bottom: 16px; }
@@ -2042,14 +1877,11 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 .agenda-entry.completed { opacity: 0.55; }
 .agenda-text { font-weight: 600; overflow-wrap: anywhere; }
 .agenda-entry.completed .agenda-text { text-decoration: line-through; }
-/* L9 (task 5): agenda meta typography rides the shared .meta-line rule —
-   these span rules keep only their layout job. */
+
 .agenda-list { margin-left: auto; }
 .agenda-bell { flex: none; }
 .agenda-bell.notified { opacity: 0.4; }
-/* tier B S4 — agenda due chip: right-aligned relative-day label closing the
-   row (LAST flex child). Tokens mirror the kanban-badge precedents: overdue
-   rides the danger token, today the accent-tinted text. */
+
 .agenda-due {
   flex: none;
   font-size: 11px;
@@ -2061,23 +1893,17 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
 }
 .agenda-due.today { color: var(--accent-text); }
 .agenda-due.overdue { color: var(--danger); }
-/* plain-list rows: the item's targetDate chip (kanban cards show dates in the
-   card UI instead) */
+
 .item-date-chip {
   font-size: 11px; padding: 1px 7px; border-radius: 999px; flex: none;
   border: 1px solid var(--border-soft); color: var(--muted);
   background: var(--bg); white-space: nowrap;
 }
 
-/* quick-capture strip (capture-foundation P1 T2) — appended at file end,
-   OUTSIDE the card-wall block per the brief */
 .quick-capture { padding: 0 10px 10px; }
 .quick-capture input { width: 100%; box-sizing: border-box; }
 .quick-capture-error { color: var(--danger, #c0392b); font-size: 12px; padding: 4px 2px; }
 
-/* #triage (P2 T5): the !INBOX triage wall — card-idiom rows, keyboard-first.
-   New block at FILE END (never inside the card-wall block per the brief);
-   tokens mirror the card-wall idiom (--row/--border-soft/--radius). */
 .triage-list {
   list-style: none;
   margin: 0;
@@ -2138,7 +1964,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   .triage-actions button { flex: 1; padding: 6px 10px; }
 }
 
-/* ===== AI suggestion badges (P3 Task 2) — appended at FILE END per plan law ===== */
 #triage .triage-ai {
   display: flex;
   flex-wrap: wrap;
@@ -2203,8 +2028,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   cursor: default;
 }
 
-/* ===== P3 Task 4: the threshold settings row (probe catch: the unlabeled
-   flex row clipped both the label wrap and the hint) ===== */
 .modal .triage-threshold-row {
   display: flex;
   flex-wrap: wrap;
@@ -2223,11 +2046,6 @@ li.selected .chip { color: var(--accent-contrast); background: var(--accent-soft
   opacity: 0.8;
 }
 
-/* ===== audit fixes (versions-27-29 round, F1/F4): triage preset chips +
-   low-confidence manual note had NO rules anywhere (classes referenced in
-   JSX, defined in no css file); chips mirror the .triage-tag idiom; the
-   manual note is a muted review line. Selectors are deliberately scope-less:
-   guessing ancestor nesting is how the dead `#triage ~` selector above died. ===== */
 .triage-presets {
   display: flex;
   flex-wrap: wrap;
@@ -2255,17 +2073,12 @@ button.triage-preset:hover {
   color: var(--text-dim, #9a8f7f);
 }
 
-/* P9 board column editor (minimal) */
 .kanban-col-menu-btn { background: transparent; border: none; color: var(--muted); cursor: pointer; padding: 0 2px; font-size: 12px; line-height: 1; }
 .kanban-swatch { width: 18px; height: 18px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
 .kanban-swatch.picked { border-color: var(--accent); }
 .kanban-col-label-input { width: 100%; background: var(--panel-input); border: 1px solid var(--border-soft); border-radius: 6px; padding: 4px 6px; color: var(--text); font-size: 13px; box-sizing: border-box; }
 .kanban-col-palette { display: flex; gap: 4px; flex-wrap: wrap; margin: 4px 0; }
 
-
-/* CAPTUREPIP #23 task 3: simple-list repeat chip + inline Repeat error —
-   same visual language as kanban's recurrence badge; error mirrors
-   kanban-reminder-hint (red inline hint) inside the preset menu */
 .repeat-chip {
   font-size: 11px; padding: 1px 7px; border-radius: 999px; flex: none;
   border: 1px solid var(--border-soft); color: var(--muted);
