@@ -329,6 +329,52 @@ pub struct SettingsDto {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SyncDivergenceDto {
+    pub id: i64,
+    pub created_at: String,
+    pub entity: String,
+    pub entity_id: String,
+    pub detail: Option<String>,
+}
+
+impl From<crate::db::sync_journal::DivergenceRow> for SyncDivergenceDto {
+    fn from(r: crate::db::sync_journal::DivergenceRow) -> Self {
+        SyncDivergenceDto {
+            id: r.id,
+            created_at: r.created_at,
+            entity: r.entity,
+            entity_id: r.entity_id,
+            detail: r.detail,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncJournalEntryDto {
+    pub id: i64,
+    pub created_at: String,
+    pub kind: String,
+    pub entity: String,
+    pub entity_id: String,
+    pub detail: Option<String>,
+}
+
+impl From<crate::db::sync_journal::JournalRow> for SyncJournalEntryDto {
+    fn from(r: crate::db::sync_journal::JournalRow) -> Self {
+        SyncJournalEntryDto {
+            id: r.id,
+            created_at: r.created_at,
+            kind: r.kind,
+            entity: r.entity,
+            entity_id: r.entity_id,
+            detail: r.detail,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncStatusDto {
     pub pending: i64,
     pub last_sync_at: Option<String>,
@@ -339,6 +385,8 @@ pub struct SyncStatusDto {
     // audit 4.2: pull-side failures that never enter the outbox queue now surface
     // in the badge via a dedicated sync_state key.
     pub last_pull_error: Option<String>,
+    // L5: number of open sync divergences awaiting user repair.
+    pub divergences: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -509,6 +557,8 @@ mod tests {
             recurrence: None,
             description: None,
             estimated_time: None,
+            server_shadow: None,
+            dirty_epoch: 0,
         };
         let dto = ItemDto::from(row);
         assert_eq!(dto.start_date.as_deref(), Some("2026-10-01"));
@@ -544,6 +594,8 @@ mod tests {
             recurrence: Some("{\"rrule\":\"FREQ=WEEKLY;INTERVAL=1\"}".into()),
             description: None,
             estimated_time: None,
+            server_shadow: None,
+            dirty_epoch: 0,
         };
         let dto: ItemDto = row.clone().into();
         let v = serde_json::to_value(&dto).unwrap();
@@ -579,6 +631,8 @@ mod tests {
             recurrence: None,
             description: Some("hello".into()),
             estimated_time: Some(2),
+            server_shadow: None,
+            dirty_epoch: 0,
         };
         let dto = ItemDto::from(row.clone());
         assert_eq!(dto.description.as_deref(), Some("hello"));
@@ -604,16 +658,19 @@ mod tests {
             syncing: false,
             last_error: None,
             last_pull_error: Some("pull endpoint returned 500".into()),
+            divergences: 0,
         };
         let v = serde_json::to_value(&dto).unwrap();
         assert_eq!(v["lastPullError"], "pull endpoint returned 500");
         assert!(v.get("last_pull_error").is_none(), "snake_case key must not leak");
+        assert_eq!(v["divergences"], 0, "camelCase divergences key");
         let empty = SyncStatusDto {
             pending: 0,
             last_sync_at: None,
             syncing: false,
             last_error: None,
             last_pull_error: None,
+            divergences: 0,
         };
         let v2 = serde_json::to_value(&empty).unwrap();
         assert!(v2["lastPullError"].is_null());

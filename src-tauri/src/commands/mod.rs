@@ -8,10 +8,10 @@ use crate::commands::dto::{
     AgendaEntryDto, AiSettingsDto, AppointmentDraftDto, BoardDto, BoardStatusDto, CategoriesDto,
     TriageSettingsDto, TriageSuggestionDto,
     ChecklistDto, ConflictDto, ConnectInfo, ItemDto, ListHit, NoteDto, NoteHit, NoteTranscribeDto,
-    SearchResultsDto, SettingsDto, SyncReportDto, SyncStatusDto, TidyDto, VoiceRecordingDto,
-    VoiceRetryStatsDto,
+    SearchResultsDto, SettingsDto, SyncDivergenceDto, SyncJournalEntryDto, SyncReportDto, SyncStatusDto,
+    TidyDto, VoiceRecordingDto, VoiceRetryStatsDto,
 };
-use crate::db::{board, checklists, items, notes, outbox};
+use crate::db::{board, checklists, items, notes, outbox, sync_journal};
 use crate::error::{AppError, AppResult};
 use crate::jotty::client::JottyClient;
 use crate::state::AppState;
@@ -1084,6 +1084,16 @@ pub(crate) fn list_conflicts_inner(conn: &Connection) -> AppResult<Vec<ConflictD
     Ok(rows)
 }
 
+pub(crate) fn list_sync_divergences_inner(conn: &Connection) -> AppResult<Vec<SyncDivergenceDto>> {
+    let rows = sync_journal::list_divergences(conn)?;
+    Ok(rows.into_iter().map(SyncDivergenceDto::from).collect())
+}
+
+pub(crate) fn recent_sync_journal_inner(conn: &Connection) -> AppResult<Vec<SyncJournalEntryDto>> {
+    let rows = sync_journal::recent_journal(conn, 20)?;
+    Ok(rows.into_iter().map(SyncJournalEntryDto::from).collect())
+}
+
 fn stage_err(keep: &str, stage: &str, e: AppError) -> AppError {
     AppError::Other(format!("resolve_conflict failed — keep={keep} stage={stage} — {e}"))
 }
@@ -1091,6 +1101,85 @@ fn stage_err(keep: &str, stage: &str, e: AppError) -> AppError {
 // Ruling C: keep=="server" → outbox::mark_done + do_sync via app handle (pull
 // re-imports server state); keep=="mine" → raw UPDATE outbox SET state='pending',
 // attempts=0 WHERE seq=?1 (outbox.rs is NOT in this task's Files list).
+/// Extract the server branch of a note conflict payload into a ServerNote.
+fn server_note_from_conflict_payload(payload: &str, entity_id: &str) -> Option<crate::jotty::models::ServerNote> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let s = v.get("server")?;
+    Some(crate::jotty::models::ServerNote {
+        id: entity_id.into(),
+        title: s.get("title")?.as_str()?.into(),
+        category: s.get("category")?.as_str()?.into(),
+        content: s.get("content").and_then(|c| c.as_str()).map(|c| c.into()),
+        created_at: s.get("created_at").and_then(|c| c.as_str()).unwrap_or("").into(),
+        updated_at: s.get("updated_at").and_then(|c| c.as_str()).unwrap_or("").into(),
+        owner: None,
+    })
+}
+
+/// Extract the server branch of a checklist conflict payload into a ServerChecklist.
+fn server_checklist_from_conflict_payload(payload: &str, entity_id: &str) -> Option<crate::jotty::models::ServerChecklist> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let s = v.get("server")?;
+    Some(crate::jotty::models::ServerChecklist {
+        id: entity_id.into(),
+        title: s.get("title")?.as_str()?.into(),
+        category: s.get("category")?.as_str()?.into(),
+        list_type: s.get("list_type").and_then(|c| c.as_str()).map(|c| c.into()),
+        items: vec![],
+        statuses: None,
+        created_at: s.get("created_at").and_then(|c| c.as_str()).unwrap_or("").into(),
+        updated_at: s.get("updated_at").and_then(|c| c.as_str()).unwrap_or("").into(),
+    })
+}
+
+struct FreshOp {
+    op_type: String,
+    payload: serde_json::Value,
+}
+
+/// Build a fresh pending op from the row's CURRENT bytes. The conflict op's
+/// stale payload must never be reused.
+fn fresh_payload_for_conflict(conn: &Connection, op: &outbox::OutboxOp) -> AppResult<FreshOp> {
+    match op.entity.as_str() {
+        "note" => {
+            let row = crate::db::notes::get(conn, &op.entity_id)?
+                .ok_or_else(|| AppError::Other(format!("note {} not found", op.entity_id)))?;
+            Ok(FreshOp {
+                op_type: "update".into(),
+                payload: serde_json::json!({
+                    "title": row.title,
+                    "content": row.content,
+                    "category": row.category,
+                }),
+            })
+        }
+        "checklist" => {
+            let row = crate::db::checklists::get_checklist(conn, &op.entity_id)?
+                .ok_or_else(|| AppError::Other(format!("checklist {} not found", op.entity_id)))?;
+            Ok(FreshOp {
+                op_type: "update".into(),
+                payload: serde_json::json!({
+                    "title": row.title,
+                    "category": row.category,
+                }),
+            })
+        }
+        "checklist_item" => {
+            let row = crate::db::items::get(conn, &op.entity_id)?
+                .ok_or_else(|| AppError::Other(format!("item {} not found", op.entity_id)))?;
+            Ok(FreshOp {
+                op_type: "update".into(),
+                payload: serde_json::json!({
+                    "checklist_id": row.checklist_id,
+                    "item_local_id": row.local_id,
+                    "text": row.text,
+                }),
+            })
+        }
+        _ => Err(AppError::Other(format!("unknown entity '{}' for keep-mine requeue", op.entity))),
+    }
+}
+
 pub(crate) async fn inner_resolve_conflict<R>(
     state: &AppState,
     app: &tauri::AppHandle<R>,
@@ -1103,17 +1192,46 @@ where
     match keep {
         "server" => {
             let conn = state.db.lock().await;
-            // closure-3 LOW: a repair failure must NOT be silent — the user
-            // chose server-wins; a failure to drop the dirty shield would
-            // leave the row diverged without notice.
-            if let Ok(op) = outbox::get(&conn, seq) {
+            // L2 closure-5: adopt the server copy carried in the conflict payload and
+            // re-stamp the shadow BEFORE do_sync. Older/generic conflict ops may not
+            // carry a server branch — fall back to the pre-L2 repair (clear the local
+            // edit clock) so the next pull is unshielded.
+            let maybe_op = outbox::get(&conn, seq).ok();
+            if let Some(op) = maybe_op {
                 let repair = match op.entity.as_str() {
-                    "note" => crate::db::notes::clear_local_edit(&conn, &op.entity_id),
-                    "checklist" => crate::db::checklists::clear_local_edit(&conn, &op.entity_id),
+                    "note" => {
+                        if let Some(server) = server_note_from_conflict_payload(&op.payload, &op.entity_id) {
+                            crate::db::notes::adopt_server(&conn, &server)
+                        } else {
+                            crate::db::notes::clear_local_edit(&conn, &op.entity_id)
+                        }
+                    }
+                    "checklist" => {
+                        if let Some(server) = server_checklist_from_conflict_payload(&op.payload, &op.entity_id) {
+                            let list_type = server.list_type.clone().unwrap_or_else(|| "simple".into());
+                            conn.execute(
+                                "UPDATE checklists SET title=?2, category=?3, list_type=?4, updated_at=?5, dirty=0, deleted_at=NULL WHERE id=?1",
+                                rusqlite::params![server.id, server.title, server.category, list_type, server.updated_at],
+                            ).map_err(AppError::from)?;
+                            crate::db::checklists::mark_list_synced(&conn, &server.id, &server.updated_at)
+                        } else {
+                            crate::db::checklists::clear_local_edit(&conn, &op.entity_id)
+                        }
+                    }
                     "checklist_item" => crate::db::items::clear_local_edit(&conn, &op.entity_id),
                     _ => Ok(()),
                 };
                 repair.map_err(|e| stage_err(keep, "repair", e))?;
+                let detail = format!("user resolved conflict keep=server for {} {}", op.entity, op.entity_id);
+                if let Err(e) = sync_journal::journal(&conn, "resolved", &op.entity, &op.entity_id, Some(&detail),
+                ) {
+                    eprintln!("JOURNAL-resolve: {e}");
+                }
+                if let Err(e) = sync_journal::resolve_divergences_for_entity(
+                    &conn, &op.entity, &op.entity_id, true,
+                ) {
+                    eprintln!("JOURNAL-resolve: {e}");
+                }
             }
             outbox::mark_done(&conn, seq).map_err(|e| stage_err(keep, "outbox", e))?;
             drop(conn);
@@ -1132,19 +1250,114 @@ where
         }
         "mine" => {
             let conn = state.db.lock().await;
+            let op = outbox::get(&conn, seq).map_err(|e| stage_err(keep, "load", e))?;
             // rowless delete conflicts are terminal (the row was removed at enqueue
             // time and can never re-resolve) — keep-mine dismisses as DONE instead
             // of requeueing into the same conflict loop (v0.21.3).
             if keep_mine_rowless_delete(&conn, seq).map_err(|e| stage_err(keep, "inspect", e))? {
-                Ok(())
-            } else {
-                conn.execute("UPDATE outbox SET state='pending', attempts=0 WHERE seq=?1", [seq])
-                    .map_err(|e| stage_err(keep, "requeue", AppError::from(e)))?;
-                Ok(())
+                let detail = format!("user resolved conflict keep=mine for {} {}", op.entity, op.entity_id);
+                if let Err(e) = sync_journal::journal(&conn, "resolved", &op.entity, &op.entity_id, Some(&detail)) {
+                    eprintln!("JOURNAL-resolve: {e}");
+                }
+                if let Err(e) = sync_journal::resolve_divergences_for_entity(&conn, &op.entity, &op.entity_id, false) {
+                    eprintln!("JOURNAL-resolve: {e}");
+                }
+                return Ok(());
             }
+            // L2 fresh-payload requeue: the stale conflict payload is superseded by
+            // the row's CURRENT bytes (a keep-mine on an edited row must push WHAT
+            // IS THERE now, not what was queued).
+            let fresh = if op.op_type == "delete" {
+                FreshOp {
+                    op_type: "delete".into(),
+                    payload: serde_json::json!({}),
+                }
+            } else {
+                fresh_payload_for_conflict(&conn, &op).map_err(|e| stage_err(keep, "requeue", e))?
+            };
+            outbox::enqueue(&conn, &fresh.op_type, &op.entity, &op.entity_id, &fresh.payload)
+                .map_err(|e| stage_err(keep, "requeue", e))?;
+            outbox::mark_done(&conn, seq).map_err(|e| stage_err(keep, "requeue", e))?;
+            let detail = format!("user resolved conflict keep=mine for {} {}", op.entity, op.entity_id);
+            if let Err(e) = sync_journal::journal(&conn, "resolved", &op.entity, &op.entity_id, Some(&detail)) {
+                eprintln!("JOURNAL-resolve: {e}");
+            }
+            if let Err(e) = sync_journal::resolve_divergences_for_entity(&conn, &op.entity, &op.entity_id, false) {
+                eprintln!("JOURNAL-resolve: {e}");
+            }
+            Ok(())
         }
         _ => Err(stage_err(keep, "unknown", AppError::Other(format!("unknown keep '{keep}'")))),
     }
+}
+
+/// L5: resolve a sync-divergence row by id. `keep=true` means server wins,
+/// `keep=false` means mine wins. Tries to reuse the existing conflict-repair
+/// path when an outbox conflict row still exists for the entity; otherwise
+/// applies the same repair (clear local edit + pull for server; requeue or
+/// no-op for mine) directly.
+pub(crate) async fn inner_resolve_sync_divergence<R>(
+    state: &AppState,
+    app: &tauri::AppHandle<R>,
+    id: i64,
+    keep: bool,
+) -> AppResult<()>
+where
+    R: tauri::Runtime + crate::sync::retry_dispatch::DispatchRetry,
+{
+    let conn = state.db.lock().await;
+    let row = sync_journal::resolve_divergence(&conn, id, keep,
+    ).map_err(|e| AppError::Other(format!("resolve_sync_divergence load failed: {e}")))?;
+    let row = row.ok_or_else(|| AppError::Other("divergence not found".into()))?;
+    let entity = row.entity;
+    let entity_id = row.entity_id;
+    // Prefer reusing the existing conflict path if an outbox conflict row exists.
+    let seq: Option<i64> = conn
+        .query_row(
+            "SELECT seq FROM outbox WHERE entity=?1 AND entity_id=?2 AND state='conflict' ORDER BY seq LIMIT 1",
+            [&entity as &dyn rusqlite::ToSql, &entity_id as &dyn rusqlite::ToSql],
+            |r| r.get(0),
+        )
+        .optional()?;
+    drop(conn);
+    if let Some(seq) = seq {
+        return inner_resolve_conflict(state, app, seq, if keep { "server" } else { "mine" }).await;
+    }
+    // No outbox conflict: apply the same semantics directly.
+    if keep {
+        let conn = state.db.lock().await;
+        let repair = match entity.as_str() {
+            "note" => notes::clear_local_edit(&conn, &entity_id),
+            "checklist" => checklists::clear_local_edit(&conn, &entity_id),
+            "checklist_item" => items::clear_local_edit(&conn, &entity_id),
+            _ => Ok(()),
+        };
+        repair.map_err(|e| AppError::Other(format!("resolve_sync_divergence repair failed: {e}")))?;
+        drop(conn);
+        crate::sync::do_sync::<R>(app).await
+            .map_err(|e| AppError::Other(format!("resolve_sync_divergence sync failed: {e}")))?;
+    } else {
+        // mine wins: if there is a pending local edit to push, enqueue a
+        // generic edit op so the next sync re-publishes the local state.
+        let conn = state.db.lock().await;
+        let dirty: Option<i64> = match entity.as_str() {
+            "note" => conn
+                .query_row("SELECT dirty FROM notes WHERE id=?1", [&entity_id], |r| r.get(0))
+                .optional()?,
+            "checklist" => conn
+                .query_row("SELECT dirty FROM checklists WHERE id=?1", [&entity_id], |r| r.get(0))
+                .optional()?,
+            "checklist_item" => conn
+                .query_row("SELECT dirty FROM checklist_items WHERE local_id=?1", [&entity_id], |r| r.get(0))
+                .optional()?,
+            _ => None,
+        };
+        if dirty == Some(1) {
+            outbox::enqueue(&conn, "edit", &entity, &entity_id, &serde_json::json!({}),
+            ).map_err(|e| AppError::Other(format!("resolve_sync_divergence requeue failed: {e}")))?;
+        }
+    }
+    Ok(())
 }
 
 // ---- connection / sync / settings ----
@@ -1244,12 +1457,14 @@ pub(crate) fn sync_status_inner(conn: &Connection, syncing: bool) -> AppResult<S
     // blocks the queue, so order by seq — first failed op is the blocker)
     let last_error: Option<String> = conn
         .query_row(
-            "SELECT last_error FROM outbox WHERE last_error IS NOT NULL AND state IN ('pending','conflict') ORDER BY seq LIMIT 1",
+            "SELECT last_error FROM outbox WHERE state IN ('pending','conflict') AND (last_error IS NOT NULL) ORDER BY seq LIMIT 1",
             [],
             |r| r.get(0),
         )
         .optional()?;
-    Ok(SyncStatusDto { pending, last_sync_at, syncing, last_error, last_pull_error })
+    let divergences = sync_journal::divergence_open_count(&conn, None, None
+    ).map_err(|e| AppError::Other(format!("sync_status divergences: {e}")))?;
+    Ok(SyncStatusDto { pending, last_sync_at, syncing, last_error, last_pull_error, divergences })
 }
 
 pub(crate) fn get_settings_inner(conn: &Connection) -> AppResult<SettingsDto> {
@@ -1987,6 +2202,28 @@ pub async fn resolve_conflict(
     keep: String,
 ) -> Result<(), String> {
     inner_resolve_conflict(&state, &app, seq, &keep).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_sync_divergences(state: tauri::State<'_, AppState>) -> Result<Vec<SyncDivergenceDto>, String> {
+    let conn = state.db.lock().await;
+    list_sync_divergences_inner(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_sync_journal(state: tauri::State<'_, AppState>) -> Result<Vec<SyncJournalEntryDto>, String> {
+    let conn = state.db.lock().await;
+    recent_sync_journal_inner(&conn).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn resolve_sync_divergence(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    id: i64,
+    keep: bool,
+) -> Result<(), String> {
+    inner_resolve_sync_divergence(&state, &app, id, keep).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3836,6 +4073,142 @@ mod tests {
             assert!(updated.is_none(), "updated_at=NULL removes the stale edit clock so the LWW gate lets server truth through");
             let op_state: String = conn.query_row("SELECT state FROM outbox WHERE seq=1", [], |r| r.get(0)).unwrap();
             assert_eq!(op_state, "done", "the conflict op is consumed by keep-server");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keep_server_repair_restamps_the_shadow() {
+        // L2 closure-5 HIGH: keep-server must ADOPT the server copy into the row
+        // and re-stamp server_shadow BEFORE do_sync, otherwise the pull's
+        // dirty-shield / 3-way merge sees the stale local edit and re-surfaces
+        // the same conflict.
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let s = MockServer::start().await;
+        let app = tauri::test::mock_app();
+        let state = test_state_with_client(&s.uri()).await;
+        app.manage(state);
+
+        let note_id: String = {
+            let state = app.state::<AppState>();
+            let conn = state.db.lock().await;
+            let local = notes::insert_local(
+                &conn,
+                &notes::NewNote { title: "base".into(), content: "base body".into(), category: "Home".into() },
+            ).unwrap();
+            notes::mark_synced(&conn, &local.id, "2026-01-01T00:00:00.000Z").unwrap();
+            notes::update_local(
+                &conn,
+                &local.id,
+                &notes::NotePatch { title: Some("local-edit".into()), content: None, category: None },
+            ).unwrap();
+            let payload = serde_json::json!({
+                "shadow": {"title":"base","content":"base body","category":"Home","updated_at":"2026-01-01T00:00:00.000Z"},
+                "local": {"title":"local-edit","content":"base body","category":"Home","updated_at":"2026-01-02T00:00:00.000Z"},
+                "server": {"title":"server-title","content":"server body","category":"Work","updated_at":"2026-07-01T00:00:00.000Z"},
+            });
+            outbox::enqueue(&conn, "conflict", "note", &local.id, &payload).unwrap();
+            outbox::mark_conflict(&conn, conn.last_insert_rowid(), "409 conflict").unwrap();
+            local.id.clone()
+        };
+
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [{
+                    "id": &note_id,
+                    "title": "server-title",
+                    "category": "Work",
+                    "content": "server body",
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "updatedAt": "2026-07-01T00:00:00.000Z"
+                }]
+            })))
+            .mount(&s).await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"checklists":[]})))
+            .mount(&s).await;
+
+        inner_resolve_conflict(&*app.state::<AppState>(), app.handle(), 1, "server",
+        ).await.unwrap();
+
+        {
+            let state = app.state::<AppState>();
+            let conn = state.db.lock().await;
+            let row = notes::get(&conn, &note_id).unwrap().unwrap();
+            assert_eq!(row.title, "server-title", "keep-server must adopt the server title");
+            assert_eq!(row.category, "Work", "keep-server must adopt the server category");
+            assert_eq!(row.content, "server body", "keep-server must adopt the server content");
+            assert!(!row.dirty, "keep-server must clear the dirty shield");
+            let shadow: serde_json::Value = serde_json::from_str(row.server_shadow.as_deref().unwrap()).unwrap();
+            assert_eq!(shadow["title"], "server-title");
+            assert_eq!(shadow["category"], "Work");
+            assert_eq!(shadow["updated_at"], "2026-07-01T00:00:00.000Z");
+            let op_state: String = conn
+                .query_row("SELECT state FROM outbox WHERE seq=1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(op_state, "done");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keep_mine_requeue_carries_a_fresh_payload() {
+        // L2 closure-5 HIGH: keep-mine must dismiss the stale conflict op and
+        // enqueue a NEW pending update whose payload is the row's CURRENT bytes,
+        // not the old conflict payload.
+        let app = tauri::test::mock_app();
+        let state = test_state_with_client("http://localhost:1111").await;
+        app.manage(state);
+
+        let seq: i64 = {
+            let state = app.state::<AppState>();
+            let conn = state.db.lock().await;
+            let local = notes::insert_local(
+                &conn,
+                &notes::NewNote { title: "base".into(), content: "base body".into(), category: "Home".into() },
+            ).unwrap();
+            notes::mark_synced(&conn, &local.id, "2026-01-01T00:00:00.000Z").unwrap();
+            notes::update_local(
+                &conn,
+                &local.id,
+                &notes::NotePatch { title: Some("stale-edit".into()), content: None, category: None },
+            ).unwrap();
+            let payload = serde_json::json!({
+                "shadow": {"title":"base","content":"base body","category":"Home","updated_at":"2026-01-01T00:00:00.000Z"},
+                "local": {"title":"stale-edit","content":"base body","category":"Home","updated_at":"2026-01-02T00:00:00.000Z"},
+                "server": {"title":"server-edit","content":"server body","category":"Work","updated_at":"2026-07-01T00:00:00.000Z"},
+            });
+            outbox::enqueue(&conn, "conflict", "note", &local.id, &payload).unwrap();
+            let seq = conn.last_insert_rowid();
+            outbox::mark_conflict(&conn, seq, "409 conflict").unwrap();
+            // The user edits again AFTER the conflict was surfaced.
+            notes::update_local(
+                &conn,
+                &local.id,
+                &notes::NotePatch { title: Some("current-edit".into()), content: None, category: None },
+            ).unwrap();
+            seq
+        };
+
+        inner_resolve_conflict(&*app.state::<AppState>(), app.handle(), seq, "mine",
+        ).await.unwrap();
+
+        {
+            let state = app.state::<AppState>();
+            let conn = state.db.lock().await;
+            let old_state: String = conn
+                .query_row("SELECT state FROM outbox WHERE seq=?1", [seq], |r| r.get(0))
+                .unwrap();
+            assert_eq!(old_state, "done", "the stale conflict op must be consumed");
+
+            let new_op = outbox::next_batch(&conn, 10).unwrap().into_iter().find(|o| o.entity == "note").expect("a fresh note update op must exist");
+            assert_eq!(new_op.op_type, "update");
+            let payload: serde_json::Value = serde_json::from_str(&new_op.payload).unwrap();
+            assert_eq!(payload["title"], "current-edit", "fresh payload must carry the CURRENT title");
+            assert_eq!(payload["content"], "base body");
+            assert_eq!(payload["category"], "Home");
+            assert!(payload.get("shadow").is_none(), "fresh update payload must not reuse conflict shape");
+            assert_ne!(new_op.seq, seq, "new op must have a new seq");
         }
     }
 

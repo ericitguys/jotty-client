@@ -2,7 +2,6 @@ use crate::db::outbox;
 use crate::error::AppResult;
 use crate::jotty::models::{flatten_items, ServerItem};
 use rusqlite::Connection;
-use serde_json::json;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ItemRow {
@@ -24,6 +23,8 @@ pub struct ItemRow {
     pub recurrence: Option<String>,
     pub description: Option<String>,
     pub estimated_time: Option<i64>,
+    pub server_shadow: Option<String>,
+    pub dirty_epoch: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +108,127 @@ pub fn flatten(server_items: &[ServerItem]) -> Vec<ServerItemFlat> {
         .collect()
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ItemShadow {
+    text: String,
+    completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_time: Option<i64>,
+    ack_epoch: i64,
+}
+
+fn item_shadow_json(shadow: &ItemShadow) -> String {
+    serde_json::to_string(shadow).unwrap_or_else(|_| "{}".into())
+}
+
+fn parse_item_shadow(s: &str) -> Option<ItemShadow> {
+    serde_json::from_str(s).ok()
+}
+
+fn item_shadow_from_row(row: &ItemRow, ack_epoch: i64) -> ItemShadow {
+    ItemShadow {
+        text: row.text.clone(),
+        completed: row.completed,
+        status: row.status.clone(),
+        priority: row.priority.clone(),
+        target_date: row.target_date.clone(),
+        start_date: row.start_date.clone(),
+        description: row.description.clone(),
+        estimated_time: row.estimated_time,
+        ack_epoch,
+    }
+}
+
+fn item_shadow_from_flat(f: &ServerItemFlat, ack_epoch: i64) -> ItemShadow {
+    ItemShadow {
+        text: f.text.clone(),
+        completed: f.completed,
+        status: f.status.clone(),
+        priority: f.priority.clone(),
+        target_date: f.target_date.clone(),
+        start_date: f.start_date.clone(),
+        description: f.description.clone(),
+        estimated_time: f.estimated_time,
+        ack_epoch,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ValueMerge<T> {
+    Adopt(T),
+    Keep,
+    Conflict,
+}
+
+fn merge_value<T: Eq + Clone>(base: &T, mine: &T, theirs: &T) -> ValueMerge<T> {
+    if mine == base {
+        if theirs == base {
+            ValueMerge::Keep
+        } else {
+            ValueMerge::Adopt(theirs.clone())
+        }
+    } else if theirs == base {
+        ValueMerge::Keep
+    } else {
+        ValueMerge::Conflict
+    }
+}
+
+fn surface_item_conflict(
+    conn: &Connection,
+    local_id: &str,
+    base: &ItemShadow,
+    local: &ItemRow,
+    server: &ServerItemFlat,
+) -> AppResult<()> {
+    let payload = serde_json::json!({
+        "shadow": {
+            "text": base.text,
+            "completed": base.completed,
+            "status": base.status,
+            "priority": base.priority,
+            "target_date": base.target_date,
+            "start_date": base.start_date,
+            "description": base.description,
+            "estimated_time": base.estimated_time,
+        },
+        "local": {
+            "text": local.text,
+            "completed": local.completed,
+            "status": local.status,
+            "priority": local.priority,
+            "target_date": local.target_date,
+            "start_date": local.start_date,
+            "description": local.description,
+            "estimated_time": local.estimated_time,
+        },
+        "server": {
+            "text": server.text,
+            "completed": server.completed,
+            "status": server.status,
+            "priority": server.priority,
+            "target_date": server.target_date,
+            "start_date": server.start_date,
+            "description": server.description,
+            "estimated_time": server.estimated_time,
+        },
+    });
+    crate::db::outbox::enqueue(conn, "conflict", "checklist_item", local_id, &payload)?;
+    let seq: i64 = conn.query_row("SELECT last_insert_rowid()", [], |r| r.get(0))?;
+    crate::db::outbox::mark_conflict(conn, seq, "L2 3-way field conflict")?;
+    Ok(())
+}
+
 fn fts_refresh(conn: &Connection, list_id: &str) -> AppResult<()> {
     conn.execute("DELETE FROM lists_fts WHERE id=?1", [list_id])?;
     conn.execute(
@@ -118,7 +240,7 @@ fn fts_refresh(conn: &Connection, list_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-const COLS: &str = "local_id, checklist_id, parent_id, text, completed, position, server_path, dirty, status, priority, target_date, start_date, server_item_id, reminder_datetime, reminder_notified, recurrence, description, estimated_time";
+const COLS: &str = "local_id, checklist_id, parent_id, text, completed, position, server_path, dirty, status, priority, target_date, start_date, server_item_id, reminder_datetime, reminder_notified, recurrence, description, estimated_time, server_shadow, dirty_epoch";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<ItemRow> {
     Ok(ItemRow {
@@ -140,6 +262,8 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<ItemRow> {
         recurrence: r.get(15)?,
         description: r.get(16)?,
         estimated_time: r.get(17)?,
+        server_shadow: r.get(18)?,
+        dirty_epoch: r.get(19)?,
     })
 }
 
@@ -150,10 +274,11 @@ pub fn get(conn: &Connection, local_id: &str) -> AppResult<Option<ItemRow>> {
 }
 
 /// keep-server conflict resolution (mirror of notes::clear_local_edit): drop
-/// the item's dirty flag so the next pull's reconcile applies server truth.
+/// the item's dirty flag AND reset its edit clock so the next pull's reconcile
+/// can apply server truth unhindered.
 pub fn clear_local_edit(conn: &Connection, local_id: &str) -> AppResult<()> {
     conn.execute(
-        "UPDATE checklist_items SET dirty=0 WHERE local_id=?1",
+        "UPDATE checklist_items SET dirty=0, updated_at=NULL WHERE local_id=?1",
         [local_id],
     )?;
     Ok(())
@@ -265,20 +390,57 @@ pub fn reconcile(conn: &Connection, checklist_id: &str, server_items: &[ServerIt
         match target {
             Some(l) => {
                 claimed.push(l.local_id.clone());
-                // Dirty rows keep their local text (the queued op owns it until it
-                // replays); clean rows mirror server truth, which repairs text on
-                // id-confirmed claims whose stored path had drifted away.
-                let text = if l.dirty { l.text.clone() } else { s.text.clone() };
-                // P8 dirty-fence law mirrors the text law: a DIRTY row's description/
-                // estimated_time are owned by its queued detail op until it replays —
-                // a clean-pull claim must not clobber the local values (fenced by
-                // reconcile_dirty_rows_keep_local_description_and_est_time).
-                let (description, estimated_time) = if l.dirty {
-                    (l.description.clone(), l.estimated_time)
-                } else {
-                    (s.description.clone(), s.estimated_time)
-                };
                 let parent_local = parent_prefix(&s.path).and_then(|p| bound.get(&p).cloned());
+                // L2 3-way field merge on clean rows; dirty rows keep their local
+                // values (the queued op owns the row). Structural fields always take
+                // the server's current path/id/parent so the layout stays bound.
+                let mut text = l.text.clone();
+                let mut completed = l.completed;
+                let mut status = l.status.clone();
+                let mut priority = l.priority.clone();
+                let mut target_date = l.target_date.clone();
+                let mut start_date = l.start_date.clone();
+                let mut description = l.description.clone();
+                let mut estimated_time = l.estimated_time;
+                let mut conflict = false;
+                let mut new_shadow = l.server_shadow.clone();
+                let never_synced = l.server_path.is_none() && l.server_item_id.is_none() && l.server_shadow.is_none();
+                if !l.dirty || never_synced {
+                    let base = l
+                        .server_shadow
+                        .as_deref()
+                        .and_then(parse_item_shadow)
+                        .unwrap_or_else(|| item_shadow_from_row(&l, l.dirty_epoch));
+                    let text_merge = merge_value(&base.text, &l.text, &s.text);
+                    let completed_merge = merge_value(&base.completed, &l.completed, &s.completed);
+                    let status_merge = merge_value(&base.status, &l.status, &s.status);
+                    let priority_merge = merge_value(&base.priority, &l.priority, &s.priority);
+                    let target_date_merge = merge_value(&base.target_date, &l.target_date, &s.target_date);
+                    let start_date_merge = merge_value(&base.start_date, &l.start_date, &s.start_date);
+                    let description_merge = merge_value(&base.description, &l.description, &s.description);
+                    let estimated_time_merge = merge_value(&base.estimated_time, &l.estimated_time, &s.estimated_time);
+                    conflict = matches!(text_merge, ValueMerge::Conflict)
+                        || matches!(completed_merge, ValueMerge::Conflict)
+                        || matches!(status_merge, ValueMerge::Conflict)
+                        || matches!(priority_merge, ValueMerge::Conflict)
+                        || matches!(target_date_merge, ValueMerge::Conflict)
+                        || matches!(start_date_merge, ValueMerge::Conflict)
+                        || matches!(description_merge, ValueMerge::Conflict)
+                        || matches!(estimated_time_merge, ValueMerge::Conflict);
+                    if conflict {
+                        surface_item_conflict(conn, &l.local_id, &base, &l, s)?;
+                    } else {
+                        text = match text_merge { ValueMerge::Adopt(v) => v, _ => text };
+                        completed = match completed_merge { ValueMerge::Adopt(v) => v, _ => completed };
+                        status = match status_merge { ValueMerge::Adopt(v) => v, _ => status };
+                        priority = match priority_merge { ValueMerge::Adopt(v) => v, _ => priority };
+                        target_date = match target_date_merge { ValueMerge::Adopt(v) => v, _ => target_date };
+                        start_date = match start_date_merge { ValueMerge::Adopt(v) => v, _ => start_date };
+                        description = match description_merge { ValueMerge::Adopt(v) => v, _ => description };
+                        estimated_time = match estimated_time_merge { ValueMerge::Adopt(v) => v, _ => estimated_time };
+                        new_shadow = Some(item_shadow_json(&item_shadow_from_flat(s, l.dirty_epoch)));
+                    }
+                }
                 // Recurrence passthrough (jotty-rec round-trip, 1.30.0): the
                 // claimed-UPDATE write OVERWRITES the column from server truth on
                 // clean rows (server-null = cleared), but a DIRTY row's local
@@ -291,21 +453,23 @@ pub fn reconcile(conn: &Connection, checklist_id: &str, server_items: &[ServerIt
                     l.recurrence.clone()
                 } else {
                     // clean row: server truth OVERWRITES, stamped serverNextDue
-                    stamp_server_recurrence(&s.recurrence)
+                    // unless a content conflict blocked adoption (then keep local).
+                    if conflict { l.recurrence.clone() } else { stamp_server_recurrence(&s.recurrence) }
                 };
                 conn.execute(
-                    "UPDATE checklist_items SET position=?2, text=?3, completed=?4, server_path=?5, status=?6, priority=?7, target_date=?8, start_date=?9, server_item_id=?10, parent_id=?11, description=?12, estimated_time=?13, recurrence=?14, dirty=0 WHERE local_id=?1",
-                    rusqlite::params![l.local_id, order as i64, text, s.completed as i64, s.path, s.status.clone(), s.priority.clone(), s.target_date.clone(), s.start_date.clone(), s.id.clone(), parent_local, description, estimated_time, rec_write],
+                    "UPDATE checklist_items SET position=?2, text=?3, completed=?4, server_path=?5, status=?6, priority=?7, target_date=?8, start_date=?9, server_item_id=?10, parent_id=?11, description=?12, estimated_time=?13, recurrence=?14, server_shadow=?15, dirty=0 WHERE local_id=?1",
+                    rusqlite::params![l.local_id, order as i64, text, completed as i64, s.path, status, priority, target_date, start_date, s.id.clone(), parent_local, description, estimated_time, rec_write, new_shadow],
                 )?;
                 bound.insert(s.path.clone(), l.local_id.clone());
             }
             None => {
                 let local_id = uuid::Uuid::new_v4().to_string();
                 let parent_local = parent_prefix(&s.path).and_then(|p| bound.get(&p).cloned());
+                let shadow = item_shadow_json(&item_shadow_from_flat(s, 0));
                 conn.execute(
-                    "INSERT INTO checklist_items (local_id, checklist_id, parent_id, text, completed, position, server_path, dirty, status, priority, target_date, start_date, server_item_id, description, estimated_time, recurrence)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                    rusqlite::params![local_id, checklist_id, parent_local, s.text, s.completed as i64, order as i64, s.path, s.status.clone(), s.priority.clone(), s.target_date.clone(), s.start_date.clone(), s.id.clone(), s.description.clone(), s.estimated_time, stamp_server_recurrence(&s.recurrence)],
+                    "INSERT INTO checklist_items (local_id, checklist_id, parent_id, text, completed, position, server_path, dirty, status, priority, target_date, start_date, server_item_id, description, estimated_time, recurrence, server_shadow)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    rusqlite::params![local_id, checklist_id, parent_local, s.text, s.completed as i64, order as i64, s.path, s.status.clone(), s.priority.clone(), s.target_date.clone(), s.start_date.clone(), s.id.clone(), s.description.clone(), s.estimated_time, stamp_server_recurrence(&s.recurrence), shadow],
                 )?;
                 bound.insert(s.path.clone(), local_id);
             }
@@ -340,8 +504,8 @@ pub fn insert_local(conn: &Connection, n: &NewItem) -> AppResult<ItemRow> {
     };
     let local_id = uuid::Uuid::new_v4().to_string();
     conn.execute(
-        "INSERT INTO checklist_items (local_id, checklist_id, parent_id, text, completed, position, server_path, dirty, status, priority, target_date)
-         VALUES (?1,?2,?3,?4,0,?5,NULL,1,?6,?7,?8)",
+        "INSERT INTO checklist_items (local_id, checklist_id, parent_id, text, completed, position, server_path, dirty, status, priority, target_date, dirty_epoch)
+         VALUES (?1,?2,?3,?4,0,?5,NULL,1,?6,?7,?8,1)",
         rusqlite::params![local_id, n.checklist_id, n.parent_local_id, n.text, parent_pos_base, n.status.clone(), n.priority.clone(), n.target_date.clone()],
     )?;
     fts_refresh(conn, &n.checklist_id)?;
@@ -349,14 +513,20 @@ pub fn insert_local(conn: &Connection, n: &NewItem) -> AppResult<ItemRow> {
 }
 
 pub fn update_local(conn: &Connection, local_id: &str, text: &str) -> AppResult<ItemRow> {
-    conn.execute("UPDATE checklist_items SET text=?2, dirty=1 WHERE local_id=?1", rusqlite::params![local_id, text])?;
+    conn.execute(
+        "UPDATE checklist_items SET text=?2, dirty=1, dirty_epoch=dirty_epoch+1 WHERE local_id=?1",
+        rusqlite::params![local_id, text],
+    )?;
     let item = get(conn, local_id)?.ok_or_else(|| crate::error::AppError::Other("item not found".into()))?;
     fts_refresh(conn, &item.checklist_id)?;
     Ok(item)
 }
 
 pub fn set_checked(conn: &Connection, local_id: &str, checked: bool) -> AppResult<ItemRow> {
-    conn.execute("UPDATE checklist_items SET completed=?2, dirty=1 WHERE local_id=?1", rusqlite::params![local_id, checked as i64])?;
+    conn.execute(
+        "UPDATE checklist_items SET completed=?2, dirty=1, dirty_epoch=dirty_epoch+1 WHERE local_id=?1",
+        rusqlite::params![local_id, checked as i64],
+    )?;
     let item = get(conn, local_id)?.ok_or_else(|| crate::error::AppError::Other("item not found".into()))?;
     Ok(item)
 }
@@ -365,7 +535,7 @@ pub fn set_checked(conn: &Connection, local_id: &str, checked: bool) -> AppResul
 /// queued set_date op owns the server write; until it replays the local
 /// value is the truth and must not be clobbered by a pull).
 pub fn set_target_date(conn: &Connection, local_id: &str, target_date: Option<String>) -> AppResult<ItemRow> {
-    conn.execute("UPDATE checklist_items SET target_date=?2, dirty=1 WHERE local_id=?1", rusqlite::params![local_id, target_date])?;
+    conn.execute("UPDATE checklist_items SET target_date=?2, dirty=1, dirty_epoch=dirty_epoch+1 WHERE local_id=?1", rusqlite::params![local_id, target_date])?;
     let item = get(conn, local_id)?.ok_or_else(|| crate::error::AppError::Other("item not found".into()))?;
     Ok(item)
 }
@@ -375,7 +545,7 @@ pub fn set_target_date(conn: &Connection, local_id: &str, target_date: Option<St
 /// set_reminder op replays it via client.set_item_reminder).
 pub fn set_reminder_local(conn: &Connection, local_id: &str, datetime: Option<String>) -> AppResult<ItemRow> {
     conn.execute(
-        "UPDATE checklist_items SET reminder_datetime=?2, dirty=1 WHERE local_id=?1",
+        "UPDATE checklist_items SET reminder_datetime=?2, dirty=1, dirty_epoch=dirty_epoch+1 WHERE local_id=?1",
         rusqlite::params![local_id, datetime],
     )?;
     Ok(get(conn, local_id)?.ok_or_else(|| crate::error::AppError::Other("item not found".into()))?)
@@ -408,7 +578,7 @@ pub fn set_status(conn: &Connection, local_id: &str, status: Option<String>, tar
     conn.execute(
         "UPDATE checklist_items SET status=?2,
             completed = CASE WHEN ?3 THEN 1 WHEN ?4 AND completed = 1 THEN 0 ELSE completed END,
-            dirty = 1
+            dirty = 1, dirty_epoch = dirty_epoch + 1
          WHERE local_id=?1",
         rusqlite::params![local_id, status, target_auto as i64, changed as i64],
     )?;
@@ -428,7 +598,7 @@ pub fn set_completed_recursive(conn: &Connection, local_id: &str, completed: boo
         i += 1;
     }
     for id in &to_update {
-        conn.execute("UPDATE checklist_items SET completed=?2, dirty=1 WHERE local_id=?1", rusqlite::params![id, completed as i64])?;
+        conn.execute("UPDATE checklist_items SET completed=?2, dirty=1, dirty_epoch=dirty_epoch+1 WHERE local_id=?1", rusqlite::params![id, completed as i64])?;
     }
     Ok(())
 }
@@ -471,8 +641,6 @@ pub fn reorder_local(conn: &Connection, checklist_id: &str, ordered_top_level_id
 mod tests {
     use super::*;
     use crate::db::{checklists, items, migrations, open};
-    use serde_json::json;
-    use std::path::Path;
 
     fn db() -> Connection {
         let dir = tempfile::tempdir().unwrap();

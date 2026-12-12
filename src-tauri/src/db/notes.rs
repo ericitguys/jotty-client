@@ -16,6 +16,8 @@ pub struct NoteRow {
     pub dirty: bool,
     pub audio_path: Option<String>,
     pub audio_duration_secs: Option<f64>,
+    pub server_shadow: Option<String>,
+    pub dirty_epoch: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -58,10 +60,12 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<NoteRow> {
         dirty: r.get::<_, i64>(7)? != 0,
         audio_path: r.get(8)?,
         audio_duration_secs: r.get(9)?,
+        server_shadow: r.get(10)?,
+        dirty_epoch: r.get(11)?,
     })
 }
 
-const COLS: &str = "id, title, content, category, created_at, updated_at, deleted_at, dirty, audio_path, audio_duration_secs";
+const COLS: &str = "id, title, content, category, created_at, updated_at, deleted_at, dirty, audio_path, audio_duration_secs, server_shadow, dirty_epoch";
 
 /// RFC3339-safe LWW compare (2026-12-12 audit leaf-P MEDIUM): the metadata
 /// gates compared RAW strings, so `…+00:00` vs `…Z` / precision variants
@@ -91,66 +95,105 @@ pub fn clear_local_edit(conn: &Connection, id: &str) -> AppResult<()> {
 }
 
 pub fn upsert_from_server(conn: &Connection, n: &ServerNote) -> AppResult<bool> {
-    let existing = conn
-        .query_row(
-            &format!("SELECT dirty, updated_at FROM notes WHERE id=?1"),
-            [&n.id],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
-        )
-        .optional()?;
-    if let Some((dirty, local_updated)) = existing {
-        if dirty == 1 {
-            return Ok(false); // local pending ops win until pushed
+    let existing = get(conn, &n.id)?;
+    if let Some(row) = existing {
+        // A local row that has never been synced (shadow NULL) and is dirty is
+        // a local insert: shield it from a server row with the same id. A clean
+        // never-synced row adopts server truth (pre-L2 rows or a delete-resurrect).
+        if row.server_shadow.is_none() && row.dirty_epoch > 0 {
+            return Ok(false);
         }
-        let local_content: String = conn
-            .query_row(
-                "SELECT content FROM notes WHERE id=?1",
-                [&n.id],
-                |r| r.get::<_, Option<String>>(0).map(|c| c.unwrap_or_default()),
+
+        let base = row
+            .server_shadow
+            .as_deref()
+            .and_then(parse_note_shadow)
+            .unwrap_or_else(|| note_shadow_from_row(&row, row.updated_at.as_deref().unwrap_or(""), 0));
+        let ack_epoch = base.ack_epoch;
+        // Dirty rows are shielded from server pulls: their queued local edits own
+        // the row until they replay and ack a new shadow.
+        if row.dirty_epoch > ack_epoch {
+            return Ok(false);
+        }
+
+        let title_merge = merge_string_field(&base.title, &row.title, &n.title);
+        let cat_merge = merge_string_field(&base.category, &row.category, &n.category);
+        let content_merge = merge_content_field(base.content.as_deref(), &row.content, n.content.as_deref());
+
+        if title_merge == FieldMerge::Conflict
+            || cat_merge == FieldMerge::Conflict
+            || content_merge == FieldMerge::Conflict
+        {
+            surface_note_conflict(conn, &n.id, &base, &row, n)?;
+            return Ok(false);
+        }
+
+        let new_title = match title_merge {
+            FieldMerge::Adopt(v) => v,
+            FieldMerge::Keep => row.title.clone(),
+            FieldMerge::Conflict => unreachable!(),
+        };
+        let new_category = match cat_merge {
+            FieldMerge::Adopt(v) => v,
+            FieldMerge::Keep => row.category.clone(),
+            FieldMerge::Conflict => unreachable!(),
+        };
+        let new_content = match content_merge {
+            FieldMerge::Adopt(v) => Some(v),
+            FieldMerge::Keep => Some(row.content.clone()),
+            FieldMerge::Conflict => unreachable!(),
+        };
+
+        let any_field_moved = new_title != row.title
+            || new_category != row.category
+            || new_content.as_deref().map(|c| !content_equal_for_pull(c, &row.content)).unwrap_or(false);
+
+        if !any_field_moved {
+            // No field movement. Metadata-only churn skip using instant LWW.
+            if local_stamp_not_older(row.updated_at.as_deref(), &n.updated_at) {
+                return Ok(false);
+            }
+            let shadow = note_shadow_from_server(n, row.dirty_epoch);
+            conn.execute(
+                "UPDATE notes SET title=?2, category=?3, created_at=?4, updated_at=?5, server_shadow=?6, dirty=0, deleted_at=NULL WHERE id=?1",
+                rusqlite::params![n.id, new_title, new_category, n.created_at, n.updated_at, note_shadow_json(&shadow)],
             )?;
-        match n.content {
-            Some(ref server_content) => {
-                if content_equal_for_pull(&local_content, &server_content) {
-                    // Contents agree — only the stamp LWW decides (no churn):
-                    // title/category still merge when the server moved.
-                    if local_stamp_not_older(local_updated.as_deref(), &n.updated_at) {
-                        return Ok(false); // LWW: local not older
-                    }
-                    conn.execute(
-                        "UPDATE notes SET title=?2, category=?3, created_at=?4, updated_at=?5, dirty=0, deleted_at=NULL WHERE id=?1",
-                        rusqlite::params![n.id, n.title, n.category, n.created_at, n.updated_at],
-                    )?;
-                } else {
-                    // TRUTH-WIN (2026-12-11 staleness report): a clean row owns
-                    // no pending push work, so the server's actual content is
-                    // authoritative whenever it differs — regardless of the
-                    // stamps. Upstream updatedAt is downstream of file writes
-                    // and can sort behind a client-side stamp, which left the
-                    // phone pinned on v1 while the web UI served v2.
-                    conn.execute(
-                        "UPDATE notes SET title=?2, content=?3, category=?4, created_at=?5, updated_at=?6, dirty=0, deleted_at=NULL WHERE id=?1",
-                        rusqlite::params![n.id, n.title, server_content, n.category, n.created_at, n.updated_at],
-                    )?;
-                }
-            }
-            None => {
-                // Metadata-only merge: never substitute "" for an omitted
-                // content field (the old unwrap_or_default blanked content).
-                if local_stamp_not_older(local_updated.as_deref(), &n.updated_at) {
-                    return Ok(false); // LWW: local not older
-                }
-                conn.execute(
-                    "UPDATE notes SET title=?2, category=?3, created_at=?4, updated_at=?5, dirty=0, deleted_at=NULL WHERE id=?1",
-                    rusqlite::params![n.id, n.title, n.category, n.created_at, n.updated_at],
-                )?;
-            }
+            fts_refresh(conn, &n.id)?;
+            return Ok(true);
         }
-    } else {
+
+        let merged_content = new_content.unwrap_or_else(|| row.content.clone());
+        let shadow = note_shadow_from_server(n, row.dirty_epoch);
         conn.execute(
-            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES (?1,?2,?3,?4,?5,?6,0)",
-            rusqlite::params![n.id, n.title, n.content.clone().unwrap_or_default(), n.category, n.created_at, n.updated_at],
+            "UPDATE notes SET title=?2, content=?3, category=?4, created_at=?5, updated_at=?6, server_shadow=?7, dirty=0, deleted_at=NULL WHERE id=?1",
+            rusqlite::params![
+                n.id,
+                new_title,
+                merged_content,
+                new_category,
+                n.created_at,
+                n.updated_at,
+                note_shadow_json(&shadow)
+            ],
         )?;
+        fts_refresh(conn, &n.id)?;
+        return Ok(true);
     }
+
+    // Brand-new server row: adopt verbatim and stamp its first shadow.
+    let shadow = note_shadow_from_server(n, 0);
+    conn.execute(
+        "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty, server_shadow, dirty_epoch) VALUES (?1,?2,?3,?4,?5,?6,0,?7,0)",
+        rusqlite::params![
+            n.id,
+            n.title,
+            n.content.clone().unwrap_or_default(),
+            n.category,
+            n.created_at,
+            n.updated_at,
+            note_shadow_json(&shadow)
+        ],
+    )?;
     fts_refresh(conn, &n.id)?;
     Ok(true)
 }
@@ -164,6 +207,125 @@ pub(crate) fn content_equal_for_pull(local: &str, server: &str) -> bool {
     local.trim_end_matches(end) == server.trim_end_matches(end)
 }
 
+fn normalize_content_for_shadow(s: &str) -> String {
+    let end = |c: char| matches!(c, '\n' | '\r' | ' ' | '\t');
+    s.trim_end_matches(end).to_string()
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct NoteShadow {
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    category: String,
+    updated_at: String,
+    ack_epoch: i64,
+}
+
+fn note_shadow_json(shadow: &NoteShadow) -> String {
+    serde_json::to_string(shadow).unwrap_or_else(|_| "{}".into())
+}
+
+fn parse_note_shadow(s: &str) -> Option<NoteShadow> {
+    serde_json::from_str(s).ok()
+}
+
+#[derive(Debug, PartialEq)]
+enum FieldMerge {
+    Adopt(String),
+    Keep,
+    Conflict,
+}
+
+fn merge_string_field(base: &str, mine: &str, theirs: &str) -> FieldMerge {
+    if mine == base {
+        if theirs == base {
+            FieldMerge::Keep
+        } else {
+            FieldMerge::Adopt(theirs.into())
+        }
+    } else if theirs == base {
+        FieldMerge::Keep
+    } else {
+        FieldMerge::Conflict
+    }
+}
+
+fn merge_content_field(base: Option<&str>, mine: &str, theirs: Option<&str>) -> FieldMerge {
+    let base_norm = base.map(normalize_content_for_shadow);
+    let theirs_norm = theirs.map(normalize_content_for_shadow);
+    let base_eq_mine = base_norm.as_deref().map(|b| content_equal_for_pull(mine, b)).unwrap_or(false);
+    let base_eq_theirs = match (&base_norm, &theirs_norm) {
+        (Some(b), Some(t)) => content_equal_for_pull(b, t),
+        (None, None) => true,
+        _ => false,
+    };
+    if base_eq_mine {
+        if base_eq_theirs {
+            FieldMerge::Keep
+        } else {
+            FieldMerge::Adopt(theirs.unwrap_or_else(|| mine.into()).into())
+        }
+    } else if base_eq_theirs {
+        FieldMerge::Keep
+    } else {
+        FieldMerge::Conflict
+    }
+}
+
+fn note_shadow_from_row(row: &NoteRow, updated_at: &str, ack_epoch: i64) -> NoteShadow {
+    NoteShadow {
+        title: row.title.clone(),
+        content: Some(normalize_content_for_shadow(&row.content)),
+        category: row.category.clone(),
+        updated_at: updated_at.into(),
+        ack_epoch,
+    }
+}
+
+fn note_shadow_from_server(n: &ServerNote, ack_epoch: i64) -> NoteShadow {
+    NoteShadow {
+        title: n.title.clone(),
+        content: n.content.as_ref().map(|c| normalize_content_for_shadow(c)),
+        category: n.category.clone(),
+        updated_at: n.updated_at.clone(),
+        ack_epoch,
+    }
+}
+
+fn surface_note_conflict(
+    conn: &Connection,
+    id: &str,
+    base: &NoteShadow,
+    local: &NoteRow,
+    server: &ServerNote,
+) -> AppResult<()> {
+    let payload = serde_json::json!({
+        "shadow": {
+            "title": base.title,
+            "content": base.content,
+            "category": base.category,
+            "updated_at": base.updated_at,
+        },
+        "local": {
+            "title": local.title,
+            "content": local.content,
+            "category": local.category,
+            "updated_at": local.updated_at,
+        },
+        "server": {
+            "title": server.title,
+            "content": server.content,
+            "category": server.category,
+            "updated_at": server.updated_at,
+        },
+    });
+    crate::db::outbox::enqueue(conn, "conflict", "note", id, &payload)?;
+    let seq: i64 = conn.query_row("SELECT last_insert_rowid()", [], |r| r.get(0))?;
+    crate::db::outbox::mark_conflict(conn, seq, "L2 3-way field conflict")?;
+    Ok(())
+}
+
 /// Adopt the server's verbatim copy (clobber-guard yield): title + category +
 /// the server's stamp, dirty cleared, search index refreshed. Same write shape
 /// as upsert_from_server's apply branch. An OMITTED content field must never
@@ -172,17 +334,19 @@ pub(crate) fn content_equal_for_pull(local: &str, server: &str) -> bool {
 /// a soft-deleted-but-server-alive row must resurrect it, matching the pull
 /// rule — otherwise the note stays hidden while its row is "clean").
 pub fn adopt_server(conn: &Connection, n: &ServerNote) -> AppResult<()> {
+    let row = get(conn, &n.id)?;
+    let ack_epoch = row.as_ref().map(|r| r.dirty_epoch).unwrap_or(0);
     match &n.content {
         Some(content) => {
             conn.execute(
-                "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=0, deleted_at=NULL WHERE id=?1",
-                rusqlite::params![n.id, n.title, content, n.category, n.updated_at],
+                "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=0, deleted_at=NULL, server_shadow=?6 WHERE id=?1",
+                rusqlite::params![n.id, n.title, content, n.category, n.updated_at, note_shadow_json(&note_shadow_from_server(n, ack_epoch))],
             )?;
         }
         None => {
             conn.execute(
-                "UPDATE notes SET title=?2, category=?3, updated_at=?4, dirty=0, deleted_at=NULL WHERE id=?1",
-                rusqlite::params![n.id, n.title, n.category, n.updated_at],
+                "UPDATE notes SET title=?2, category=?3, updated_at=?4, dirty=0, deleted_at=NULL, server_shadow=?5 WHERE id=?1",
+                rusqlite::params![n.id, n.title, n.category, n.updated_at, note_shadow_json(&note_shadow_from_server(n, ack_epoch))],
             )?;
         }
     }
@@ -215,7 +379,7 @@ pub fn insert_local(conn: &Connection, n: &NewNote) -> AppResult<NoteRow> {
     let id = uuid::Uuid::new_v4().to_string();
     let ts = now();
     conn.execute(
-        "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES (?1,?2,?3,?4,?5,?5,1)",
+        "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty, dirty_epoch) VALUES (?1,?2,?3,?4,?5,?5,1,1)",
         rusqlite::params![id, n.title, n.content, n.category, ts],
     )?;
     fts_refresh(conn, &id)?;
@@ -230,7 +394,7 @@ pub fn update_local(conn: &Connection, id: &str, p: &NotePatch) -> AppResult<Not
         // write time ("did the server move after I made this edit?"). The base
         // version is lost here — the guard's stamp is now event-time, not the
         // old base-stamp proxy.
-        "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=1 WHERE id=?1",
+        "UPDATE notes SET title=?2, content=?3, category=?4, updated_at=?5, dirty=1, dirty_epoch=dirty_epoch+1 WHERE id=?1",
         rusqlite::params![
             id,
             p.title.clone().unwrap_or(existing.title),
@@ -278,9 +442,21 @@ pub fn list(conn: &Connection, include_deleted: bool) -> AppResult<Vec<NoteRow>>
 }
 
 pub fn mark_synced(conn: &Connection, id: &str, server_updated_at: &str) -> AppResult<()> {
+    let row = get(conn, id)?;
+    let ack_epoch = row.as_ref().map(|r| r.dirty_epoch).unwrap_or(0);
+    let shadow = row
+        .as_ref()
+        .map(|r| note_shadow_from_row(r, server_updated_at, ack_epoch))
+        .unwrap_or_else(|| NoteShadow {
+            title: String::new(),
+            content: None,
+            category: String::new(),
+            updated_at: server_updated_at.into(),
+            ack_epoch,
+        });
     conn.execute(
-        "UPDATE notes SET dirty=0, updated_at=?2 WHERE id=?1",
-        rusqlite::params![id, server_updated_at],
+        "UPDATE notes SET dirty=0, updated_at=?2, server_shadow=?3 WHERE id=?1",
+        rusqlite::params![id, server_updated_at, note_shadow_json(&shadow)],
     )?;
     Ok(())
 }
@@ -335,6 +511,8 @@ mod tests {
         // truth-win only fires on real content divergence)
         let mut same = server_note(&local.id, "old", "2025-01-01T00:00:00.000Z");
         same.content = Some("".into());
+        same.category = "Home".into();
+        same.title = "mine".into();
         assert!(!upsert_from_server(&conn, &same).unwrap());
         // newer server update wins
         assert!(upsert_from_server(&conn, &server_note(&local.id, "new-title", "2027-01-01T00:00:00.000Z")).unwrap());
@@ -397,6 +575,7 @@ mod tests {
         mark_synced(&conn, &local.id, "2026-02-01T00:00:00Z").unwrap();
         let mut server = server_note(&local.id, "server", "2026-02-01T00:00:00.500+00:00");
         server.content = Some("same".into());
+        server.category = "Home".into();
         assert!(
             upsert_from_server(&conn, &server).unwrap(),
             "an instant-newer server stamp must merge metadata even when the string sort says older"
@@ -404,8 +583,9 @@ mod tests {
         assert_eq!(get(&conn, &local.id).unwrap().unwrap().title, "server");
         // (b) the SAME instant in a different format → skip (no churn)
         mark_synced(&conn, &local.id, "2026-02-01T00:00:00.000Z").unwrap();
-        let mut same_instant = server_note(&local.id, "same-instant", "2026-02-01T00:00:00+00:00");
+        let mut same_instant = server_note(&local.id, "server", "2026-02-01T00:00:00+00:00");
         same_instant.content = Some("same".into());
+        same_instant.category = "Home".into();
         assert!(!upsert_from_server(&conn, &same_instant).unwrap());
         assert_eq!(get(&conn, &local.id).unwrap().unwrap().title, "server", "equal instants must not churn the row");
     }
@@ -446,6 +626,7 @@ mod tests {
         mark_synced(&conn, &local.id, stamp).unwrap();
         let mut theirs = server_note(&local.id, "t", stamp);
         theirs.content = Some("body\n\n\u{200b}".into()); // same content, server-trimmed
+        theirs.category = "Home".into();
         assert!(
             !upsert_from_server(&conn, &theirs).unwrap(),
             "trailing-trim-equal content must not re-apply"
@@ -611,5 +792,142 @@ mod tests {
         .expect("seed inbox note");
         let second = super::capture_title(&conn);
         assert_ne!(first, second, "must not reuse a live !INBOX title");
+    }
+
+    // L2 3-way envelope merge + shadow-stamping fences.
+
+    #[test]
+    fn upsert_conflicts_when_both_sides_moved() {
+        // mutation: surface_note_conflict — both local and server moved the same
+        // field relative to the acknowledged shadow.
+        let conn = db();
+        let local = insert_local(
+            &conn,
+            &NewNote {
+                title: "base".into(),
+                content: "base body".into(),
+                category: "Home".into(),
+            },
+        )
+        .unwrap();
+        mark_synced(&conn, &local.id, "2026-01-01T00:00:00.000Z").unwrap();
+        // clean local move relative to the acknowledged shadow (do NOT use
+        // update_local, which would bump dirty_epoch and engage the dirty shield).
+        conn.execute(
+            "UPDATE notes SET title='mine', dirty=0 WHERE id=?1",
+            [&local.id],
+        )
+        .unwrap();
+        let mut server = server_note(&local.id, "theirs", "2026-02-01T00:00:00.000Z");
+        server.content = Some("base body".into());
+        server.category = "Home".into();
+        assert!(!upsert_from_server(&conn, &server).unwrap());
+        let row = get(&conn, &local.id).unwrap().unwrap();
+        assert_eq!(row.title, "mine", "conflict must keep the local edit");
+        let payload: serde_json::Value = conn
+            .query_row(
+                "SELECT payload FROM outbox WHERE entity='note' AND state='conflict' AND op_type='conflict' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| {
+                    let s: String = r.get(0)?;
+                    Ok(serde_json::from_str::<serde_json::Value>(&s).unwrap_or_default())
+                },
+            )
+            .unwrap();
+        assert_eq!(payload["local"]["title"], "mine");
+        assert_eq!(payload["server"]["title"], "theirs");
+    }
+
+    #[test]
+    fn dirty_rows_are_exempt_from_the_shadow_merge() {
+        // mutation: upsert_from_server dirty-shield — a row with dirty_epoch ahead
+        // of its shadow ack_epoch must be skipped entirely (no conflict, no clobber).
+        let conn = db();
+        let local = insert_local(
+            &conn,
+            &NewNote {
+                title: "mine".into(),
+                content: "".into(),
+                category: "Home".into(),
+            },
+        )
+        .unwrap();
+        let server = server_note(&local.id, "theirs", "2099-01-01T00:00:00.000Z");
+        assert!(!upsert_from_server(&conn, &server).unwrap(), "dirty row must be skipped");
+        let row = get(&conn, &local.id).unwrap().unwrap();
+        assert_eq!(row.title, "mine");
+        assert!(row.dirty);
+        assert!(row.dirty_epoch > 0);
+        let conflicts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outbox WHERE entity='note' AND state='conflict'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(conflicts, 0, "dirty rows must not generate conflicts");
+    }
+
+    #[test]
+    fn shadow_stamped_on_mark_synced_and_adopt_server() {
+        // mutation: mark_synced and adopt_server must both stamp server_shadow.
+        let conn = db();
+        let local = insert_local(
+            &conn,
+            &NewNote {
+                title: "mine".into(),
+                content: "body".into(),
+                category: "Home".into(),
+            },
+        )
+        .unwrap();
+        mark_synced(&conn, &local.id, "2026-03-01T00:00:00.000Z").unwrap();
+        let row = get(&conn, &local.id).unwrap().unwrap();
+        assert!(!row.dirty);
+        let shadow: NoteShadow = serde_json::from_str(row.server_shadow.as_deref().unwrap()).unwrap();
+        assert_eq!(shadow.title, "mine");
+        assert_eq!(shadow.updated_at, "2026-03-01T00:00:00.000Z");
+        assert_eq!(shadow.ack_epoch, row.dirty_epoch, "mark_synced ack_epoch must match the row's dirty_epoch");
+
+        let server = server_note(&local.id, "server", "2026-05-01T00:00:00.000Z");
+        adopt_server(&conn, &server).unwrap();
+        let row = get(&conn, &local.id).unwrap().unwrap();
+        assert_eq!(row.title, "server");
+        assert!(!row.dirty);
+        let shadow: NoteShadow = serde_json::from_str(row.server_shadow.as_deref().unwrap()).unwrap();
+        assert_eq!(shadow.title, "server");
+        assert_eq!(shadow.updated_at, "2026-05-01T00:00:00.000Z");
+        assert_eq!(shadow.ack_epoch, row.dirty_epoch, "adopt_server ack_epoch must match the row's dirty_epoch");
+    }
+
+    #[test]
+    fn upsert_heals_un_acked_local_residue() {
+        // theirs==base case: server unchanged from shadow, clean row has a local
+        // residue. The implementation keeps the local value (no conflict) and
+        // refreshes metadata/shadow to the server stamp.
+        let conn = db();
+        let local = insert_local(
+            &conn,
+            &NewNote {
+                title: "base".into(),
+                content: "body".into(),
+                category: "Home".into(),
+            },
+        )
+        .unwrap();
+        mark_synced(&conn, &local.id, "2026-01-01T00:00:00.000Z").unwrap();
+        // clean residue: title changed without dirty_epoch/updated_at bump
+        conn.execute(
+            "UPDATE notes SET title='residue', dirty=0, dirty_epoch=0, updated_at='2025-01-01T00:00:00.000Z' WHERE id=?1",
+            [&local.id],
+        )
+        .unwrap();
+        let mut server = server_note(&local.id, "base", "2026-02-01T00:00:00.000Z");
+        server.content = Some("body".into());
+        server.category = "Home".into();
+        assert!(upsert_from_server(&conn, &server).unwrap(), "metadata refresh must apply");
+        let row = get(&conn, &local.id).unwrap().unwrap();
+        assert_eq!(row.title, "residue", "local residue must be kept when server did not move");
+        assert!(!row.dirty);
+        let conflicts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outbox WHERE entity='note' AND state='conflict'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(conflicts, 0);
     }
 }

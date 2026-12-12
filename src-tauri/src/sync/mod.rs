@@ -3,6 +3,7 @@ pub mod push;
 pub mod resolve;
 
 use rusqlite::Connection;
+use crate::db::sync_journal;
 use crate::error::AppResult;
 use crate::jotty::client::JottyClient;
 
@@ -34,6 +35,37 @@ pub struct SyncReport {
     pub errors: Vec<String>,
 }
 
+// L4 scheduler-driven full-inventory audit sweep interval (6 hours).
+const AUDIT_INTERVAL_SECS: i64 = 6 * 60 * 60;
+
+fn is_audit_due(conn: &Connection) -> bool {
+    let last: Option<String> = match conn.query_row(
+        "SELECT value FROM sync_state WHERE key='last_audit_at'", [], |r| r.get(0)).optional()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("last_audit_at read failed; treating audit as due: {e}");
+            return true;
+        }
+    };
+    match last.and_then(|l| chrono::DateTime::parse_from_rfc3339(&l).ok()) {
+        Some(t) => {
+            let since = (chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_seconds();
+            since >= AUDIT_INTERVAL_SECS
+        }
+        None => true,
+    }
+}
+
+fn record_audit_now(conn: &Connection) -> AppResult<()> {
+    let now = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO sync_state(key,value) VALUES ('last_audit_at',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [now],
+    )?;
+    Ok(())
+}
+
 pub async fn run(conn: &mut Connection, client: &JottyClient) -> AppResult<SyncReport> {
     let mut errors = Vec::new();
     let push_res = push::push_pending(conn, client).await;
@@ -45,13 +77,31 @@ pub async fn run(conn: &mut Connection, client: &JottyClient) -> AppResult<SyncR
         }
     };
     let pull_res = pull::pull_all(conn, client).await;
-    let pull_stats = match pull_res {
-        Ok(s) => s,
+    let pull_stats = match &pull_res {
+        Ok(s) => s.clone(),
         Err(e) => {
             errors.push(format!("pull failed: {e}"));
             pull::PullStats::default()
         }
     };
+
+    // L4 scheduler-driven full-inventory audit sweep: only when the interval has
+    // elapsed and the normal pull succeeded. Audit failures are fail-soft;
+    // they are logged but never fail the sync cycle.
+    if pull_res.is_ok() && is_audit_due(conn) {
+        match pull::full_inventory_audit(conn, client).await {
+            Ok(stats) => {
+                if let Err(e) = record_audit_now(conn) {
+                    log::warn!("failed to record last_audit_at: {e}");
+                }
+                log::info!("full inventory audit complete: {stats:?}");
+            }
+            Err(e) => {
+                log::warn!("full inventory audit failed (fail-soft): {e}");
+            }
+        }
+    }
+
     Ok(SyncReport { pushed, push_conflicts, pull: pull_stats, errors })
 }
 
@@ -205,6 +255,12 @@ where
     }
 
     if let Ok(report) = &result {
+        // L5: prune ancient sync-journal rows (>30 days); divergences are never
+        // auto-deleted. Fail-soft: a sweep error must not break the sync report.
+        {
+            let conn = state.db.lock().await;
+            let _ = sync_journal::retention_sweep(&conn);
+        }
         use tauri::Emitter;
         let _ = app.emit("sync-updated", serde_json::to_value(report).unwrap_or_default());
     }
@@ -269,12 +325,75 @@ mod tests {
         assert_eq!(report.pushed, 1);
         let o = order.lock().unwrap();
         // The push cycle OPENS with the clobber-guard's catalog read (a
-        // preflight for the queued note/update), then the write, then the
-        // pull's reconcile read — the invariant is writes-before-pull:
-        // "push" must appear before the LAST "pull".
-        assert_eq!(o.as_slice(), &["pull", "push", "pull"], "push WRITE must precede the pull reconcile; the guard read rides the push cycle");
+        // The push cycle OPENS with the clobber-guard's catalog read (a
+        // preflight for the queued note/update), then the write, then the L3
+        // verify-after-write read, and finally the pull's reconcile read. The
+        // invariant is writes-before-pull: "push" must appear before the LAST
+        // "pull". Trailing L4 audit reads may add catalog fetches, so assert
+        // ORDER, not exact count.
+        let last_pull_idx = o.iter().rposition(|x| x == &"pull").expect("at least one pull");
+        let push_idx = o.iter().position(|x| x == &"push").expect("push occurred");
+        assert!(push_idx < last_pull_idx, "push WRITE must precede the pull reconcile; the guard and verify reads ride the push cycle");
         // note survived (pushed, then pull LWW saw our newer updatedAt)
         assert!(notes::get(&conn, "n1").unwrap().is_some());
+    }
+
+    // L4 fence: the full-inventory audit sweep runs only when the interval has
+    // elapsed. Two consecutive sync cycles should trigger exactly one audit;
+    // the second cycle must issue zero audit catalog GETs.
+    #[tokio::test]
+    async fn audit_sweep_waits_for_interval() {
+        fn db() -> rusqlite::Connection {
+            let dir = tempfile::tempdir().unwrap();
+            let c = open(&dir.path().join("t.db")).unwrap();
+            std::mem::forget(dir);
+            migrations::run(&c).unwrap();
+            c
+        }
+
+        let s = MockServer::start().await;
+        let mut conn = db();
+        let mut client = JottyClient::new(&s.uri(), "ck").unwrap();
+        client.set_catalog_page_size(1000);
+
+        let empty_notes = serde_json::json!({"notes": [], "total": 0});
+        let empty_lists = serde_json::json!({"checklists": [], "total": 0});
+
+        // Cycle 1: no last_audit_at, so the audit is due. Each catalog endpoint
+        // is hit twice (once by pull, once by the audit sweep).
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_notes.clone()))
+            .expect(2)
+            .mount(&s).await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_lists.clone()))
+            .expect(2)
+            .mount(&s).await;
+
+        let r1 = run(&mut conn, &client).await.unwrap();
+        assert!(r1.errors.is_empty(), "first sync cycle should not report errors");
+        let last_audit: Option<String> = conn
+            .query_row("SELECT value FROM sync_state WHERE key='last_audit_at'", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert!(last_audit.is_some(), "first cycle should record last_audit_at");
+        s.verify().await;
+        s.reset().await;
+
+        // Cycle 2: last_audit_at is fresh, so the audit must be skipped. Each
+        // catalog endpoint is hit exactly once (pull only).
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_notes.clone()))
+            .expect(1)
+            .mount(&s).await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_lists.clone()))
+            .expect(1)
+            .mount(&s).await;
+
+        let r2 = run(&mut conn, &client).await.unwrap();
+        assert!(r2.errors.is_empty(), "second sync cycle should not report errors");
+        s.verify().await;
     }
 
     // audit 4.2 RED: do_sync persists pull failures under a dedicated sync_state

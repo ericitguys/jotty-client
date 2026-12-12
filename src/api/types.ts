@@ -52,7 +52,9 @@ export interface SearchResultsDto {
   notes: { id: string; title: string; snippet: string }[];
   checklists: { id: string; title: string; itemText: string }[];
 }
-export interface SyncStatusDto { pending: number; lastSyncAt: string | null; syncing: boolean; lastError: string | null; lastPullError: string | null; }
+export interface SyncStatusDto { pending: number; lastSyncAt: string | null; syncing: boolean; lastError: string | null; lastPullError: string | null; divergences: number; }
+export interface SyncDivergenceDto { id: number; createdAt: string; entity: string; entityId: string; detail: string | null; }
+export interface SyncJournalEntryDto { id: number; createdAt: string; kind: string; entity: string; entityId: string; detail: string | null; }
 /** trigger_sync's report (Rust SyncReportDto, commands/dto.rs — serde
  * camelCase). NOT the "sync-updated" event payload: that serializes
  * sync::PullStats SNAKE_CASE (enrichment_errors/notes_applied/lists_applied/
