@@ -248,6 +248,10 @@ pub struct AuditStats {
     pub lists_imported: usize,
     pub notes_tombstoned: usize,
     pub lists_tombstoned: usize,
+    /// dirty rows whose divergence the audit skipped because a pending push op
+    /// owns them (they reconcile on the next push+pull — no divergence noise).
+    #[serde(default)]
+    pub notes_skipped_pending: usize,
 }
 
 pub async fn full_inventory_audit(conn: &mut Connection, client: &JottyClient) -> AppResult<AuditStats> {
@@ -283,13 +287,22 @@ pub async fn full_inventory_audit(conn: &mut Connection, client: &JottyClient) -
                 Some(row) => {
                     if note_fingerprint(&row) != server_note_fingerprint(srv) {
                         if row.dirty {
-                            surface_conflict(&tx, "note", id, serde_json::json!({
-                                "id": row.id,
-                                "title": row.title,
-                                "content": row.content,
-                                "category": row.category,
-                            }), "audit: server fingerprint diverged while local edits pending")?;
-                            stats.notes_conflicted += 1;
+                            // (merge review 1, MEDIUM #2): a pending push op owns
+                            // this row — its guard will yield-or-PUT and the next
+                            // pull reconciles; opening a divergence here would be
+                            // pure noise. SKIP; without pending work a dirty row
+                            // with a diverged server twin is a real conflict.
+                            if outbox::has_pending_for(&tx, "note", &id)? {
+                                stats.notes_skipped_pending += 1;
+                            } else {
+                                surface_conflict(&tx, "note", id, serde_json::json!({
+                                    "id": row.id,
+                                    "title": row.title,
+                                    "content": row.content,
+                                    "category": row.category,
+                                }), "audit: server fingerprint diverged while local edits pending")?;
+                                stats.notes_conflicted += 1;
+                            }
                         } else {
                             notes::adopt_server(&tx, srv)?;
                             stats.notes_healed += 1;
@@ -338,12 +351,19 @@ pub async fn full_inventory_audit(conn: &mut Connection, client: &JottyClient) -
                 Some(row) => {
                     if checklist_fingerprint(&row) != server_checklist_fingerprint(srv) {
                         if row.dirty {
-                            surface_conflict(&tx, "checklist", id, serde_json::json!({
-                                "id": row.id,
-                                "title": row.title,
-                                "category": row.category,
-                            }), "audit: server fingerprint diverged while local edits pending")?;
-                            stats.lists_conflicted += 1;
+                            // (merge review 1, MEDIUM #2 mirror): a pending push op
+                            // owns the row — no divergence noise; the push+pull
+                            // cycle reconciles it.
+                            if outbox::has_pending_for(&tx, "checklist", &id)? {
+                                stats.notes_skipped_pending += 1;
+                            } else {
+                                surface_conflict(&tx, "checklist", id, serde_json::json!({
+                                    "id": row.id,
+                                    "title": row.title,
+                                    "category": row.category,
+                                }), "audit: server fingerprint diverged while local edits pending")?;
+                                stats.lists_conflicted += 1;
+                            }
                         } else {
                             checklists::adopt_server(&tx, srv)?;
                             stats.lists_healed += 1;
@@ -1196,6 +1216,43 @@ mod tests {
         let conflict_count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM outbox WHERE state='conflict' AND entity='note' AND entity_id='n2'", [], |r| r.get(0)).unwrap();
         assert_eq!(conflict_count, 1, "conflict row must exist");
+    }
+
+    #[tokio::test]
+    async fn audit_skips_a_divergence_when_a_pending_push_op_owns_the_row() {
+        // (merge review 1, MEDIUM #2): the audit must not open a divergence for
+        // a dirty row whose server twin diverged WHILE a pending push op sits in
+        // the outbox for it — the push's own guard yields-or-PUTs and the next
+        // pull reconciles. Mutation: remove the has_pending_for skip in the
+        // audit and the fence goes red (a conflict row appears).
+        let s = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "notes": [note_json("n1", "ServerTitle", "2026-02-01T00:00:00.000Z")],
+                "total": 1
+            })))
+            .mount(&s).await;
+        Mock::given(method("GET")).and(path("/api/checklists"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"checklists": [], "total": 0})))
+            .mount(&s).await;
+        let mut conn = db();
+        // dirty local row with a diverged server twin + a queued update op
+        let dirty = notes::insert_local(
+            &conn, &notes::NewNote { title: "Dirty".into(), content: "d".into(), category: "Home".into() }
+        ).unwrap();
+        conn.execute("UPDATE notes SET id='n1', dirty=1, updated_at='2026-01-01T00:00:00.000Z' WHERE id=?1", [&dirty.id]).unwrap();
+        crate::db::outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id":"n1","title":"Dirty","content":"d","category":"Home"})).unwrap();
+
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = full_inventory_audit(&mut conn, &client).await.unwrap();
+        assert_eq!(stats.notes_skipped_pending, 1, "the owned divergence must be skipped, not surfaced");
+        assert_eq!(stats.notes_conflicted, 0);
+        let conflict_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM outbox WHERE state='conflict' AND entity='note' AND entity_id='n1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(conflict_count, 0, "no conflict row while a pending op owns the row");
+        // the pending op is untouched — its push remains the reconciliation path
+        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE state='pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 1);
     }
 
     #[test]
