@@ -509,6 +509,8 @@ mod tests {
             recurrence: None,
             description: None,
             estimated_time: None,
+            server_shadow: None,
+            dirty_epoch: 0,
         };
         let dto = ItemDto::from(row);
         assert_eq!(dto.start_date.as_deref(), Some("2026-10-01"));
@@ -544,6 +546,8 @@ mod tests {
             recurrence: Some("{\"rrule\":\"FREQ=WEEKLY;INTERVAL=1\"}".into()),
             description: None,
             estimated_time: None,
+            server_shadow: None,
+            dirty_epoch: 0,
         };
         let dto: ItemDto = row.clone().into();
         let v = serde_json::to_value(&dto).unwrap();
@@ -579,6 +583,8 @@ mod tests {
             recurrence: None,
             description: Some("hello".into()),
             estimated_time: Some(2),
+            server_shadow: None,
+            dirty_epoch: 0,
         };
         let dto = ItemDto::from(row.clone());
         assert_eq!(dto.description.as_deref(), Some("hello"));
