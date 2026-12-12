@@ -276,7 +276,7 @@ mod tests {
         .unwrap();
         run(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 8, "run() must land on v8 after the v7 seed");
+        assert!(v >= 8, "run() must land on v8 or later (v9 journals stack additively), got {v}");
 
         fn has_col(conn: &Connection, table: &str, col: &str, typ: &str) -> bool {
             let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();

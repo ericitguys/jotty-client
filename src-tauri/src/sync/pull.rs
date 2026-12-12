@@ -1093,10 +1093,11 @@ mod tests {
 
         let mut conn = db();
         // a local clean note that only appears on page 2 must survive
+        // (epoch 0 = legacy clean row: it emulates a pre-L2 import, not a local edit)
         let local_n3 = notes::insert_local(
             &conn, &notes::NewNote { title: "C".into(), content: "local".into(), category: "Home".into() }
         ).unwrap();
-        conn.execute("UPDATE notes SET id='n3', dirty=0, deleted_at=NULL, updated_at='2026-01-01T00:00:00.000Z' WHERE id=?1", [&local_n3.id]).unwrap();
+        conn.execute("UPDATE notes SET id='n3', dirty=0, deleted_at=NULL, updated_at='2026-01-01T00:00:00.000Z', dirty_epoch=0 WHERE id=?1", [&local_n3.id]).unwrap();
 
         let mut client = JottyClient::new(&s.uri(), "ck").unwrap();
         client.set_catalog_page_size(page_size);
@@ -1203,6 +1204,7 @@ mod tests {
             id: "n".into(), title: "  Title ".into(), content: "c".into(), category: "Home".into(),
             created_at: None, updated_at: Some("2026-01-01T00:00:00.000Z".into()),
             deleted_at: None, dirty: false, audio_path: None, audio_duration_secs: None,
+            server_shadow: None, dirty_epoch: 0,
         };
         let srv = ServerNote {
             id: "n".into(), title: "Title".into(), content: Some("c".into()), category: "Home".into(),
