@@ -125,6 +125,16 @@ ALTER TABLE checklist_items ADD COLUMN recurrence TEXT;
         fetched_at TEXT NOT NULL
     );
     "#,
+    // v8 — L2 per-row server shadow + dirty epoch for field-level 3-way pull merge.
+    // Additive: existing rows keep NULL server_shadow (never synced) and 0 dirty_epoch.
+    r#"
+    ALTER TABLE notes ADD COLUMN server_shadow TEXT;
+    ALTER TABLE notes ADD COLUMN dirty_epoch INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE checklists ADD COLUMN server_shadow TEXT;
+    ALTER TABLE checklists ADD COLUMN dirty_epoch INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE checklist_items ADD COLUMN server_shadow TEXT;
+    ALTER TABLE checklist_items ADD COLUMN dirty_epoch INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 pub fn run(conn: &Connection) -> AppResult<()> {
@@ -196,10 +206,10 @@ mod tests {
              VALUES ('it-1','l1',NULL,'card a',1,0,'0',0,'todo','high','2026-10-01','2026-09-30',NULL,NULL,NULL,NULL)",
             [],
         ).unwrap();
-        // upgrade v5 -> latest through the REAL run() (now v7)
+        // upgrade v5 -> latest through the REAL run() (now v8)
         run(&conn).unwrap();
         let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(v, 7, "run() must land on the latest version after the v5 seed");
+        assert_eq!(v, 8, "run() must land on the latest version after the v5 seed");
         let (text, status, priority, target_date, recurrence, description, estimated_time): (
             String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<i64>,
         ) = conn.query_row(
@@ -214,5 +224,75 @@ mod tests {
         assert_eq!(recurrence, None);
         assert_eq!(description, None, "new v6 column starts NULL on migrated rows");
         assert_eq!(estimated_time, None, "new v6 column starts NULL on migrated rows");
+    }
+
+    // v7 -> v8 must be ADDITIVE: server_shadow is NULL (never synced) and
+    // dirty_epoch defaults to 0 for pre-existing rows; no data loss.
+    #[test]
+    fn migration_v8_is_additive_rows_survive_with_null_shadow() {
+        let conn = db();
+        for (i, sql) in MIGRATIONS.iter().enumerate().take(7) {
+            conn.execute_batch(sql).unwrap();
+            conn.pragma_update(None, "user_version", (i + 1) as i64).unwrap();
+        }
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 7, "seed state must be the real v7");
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty) VALUES ('n1','T','C','Home','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','L','Home','simple','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO checklist_items (local_id, checklist_id, parent_id, text, completed, position, server_path, dirty)
+             VALUES ('i1','l1',NULL,'item',0,0,'0',0)",
+            [],
+        )
+        .unwrap();
+        run(&conn).unwrap();
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, 8, "run() must land on v8 after the v7 seed");
+
+        fn has_col(conn: &Connection, table: &str, col: &str, typ: &str) -> bool {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+            let cols: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            cols.iter().any(|(n, t)| n == col && t == typ)
+        }
+        assert!(has_col(&conn, "notes", "server_shadow", "TEXT"));
+        assert!(has_col(&conn, "notes", "dirty_epoch", "INTEGER"));
+        assert!(has_col(&conn, "checklists", "server_shadow", "TEXT"));
+        assert!(has_col(&conn, "checklists", "dirty_epoch", "INTEGER"));
+        assert!(has_col(&conn, "checklist_items", "server_shadow", "TEXT"));
+        assert!(has_col(&conn, "checklist_items", "dirty_epoch", "INTEGER"));
+
+        let (shadow, epoch): (Option<String>, i64) = conn
+            .query_row("SELECT server_shadow, dirty_epoch FROM notes WHERE id='n1'", [], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap();
+        assert!(shadow.is_none(), "pre-existing notes keep NULL server_shadow");
+        assert_eq!(epoch, 0, "pre-existing notes keep dirty_epoch 0");
+        let (shadow, epoch): (Option<String>, i64) = conn
+            .query_row("SELECT server_shadow, dirty_epoch FROM checklists WHERE id='l1'", [], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap();
+        assert!(shadow.is_none());
+        assert_eq!(epoch, 0);
+        let (shadow, epoch): (Option<String>, i64) = conn
+            .query_row("SELECT server_shadow, dirty_epoch FROM checklist_items WHERE local_id='i1'", [], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap();
+        assert!(shadow.is_none());
+        assert_eq!(epoch, 0);
     }
 }
