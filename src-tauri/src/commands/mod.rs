@@ -1306,8 +1306,11 @@ where
     R: tauri::Runtime + crate::sync::retry_dispatch::DispatchRetry,
 {
     let conn = state.db.lock().await;
-    let row = sync_journal::resolve_divergence(&conn, id, keep,
-    ).map_err(|e| AppError::Other(format!("resolve_sync_divergence load failed: {e}")))?;
+    // (closure round: fix B3) state flips AFTER the repair succeeds — flipping
+    // before let the chip vanish even when the repair failed, hiding a real
+    // divergence. Keep the row OPEN through the repair, close below.
+    let row: Option<sync_journal::DivergenceRow> = sync_journal::get_divergence(&conn, id)
+        .map_err(|e| AppError::Other(format!("resolve_sync_divergence load failed: {e}")))?;
     let row = row.ok_or_else(|| AppError::Other("divergence not found".into()))?;
     let entity = row.entity;
     let entity_id = row.entity_id;
@@ -1321,7 +1324,14 @@ where
         .optional()?;
     drop(conn);
     if let Some(seq) = seq {
-        return inner_resolve_conflict(state, app, seq, if keep { "server" } else { "mine" }).await;
+        let result = inner_resolve_conflict(state, app, seq, if keep { "server" } else { "mine" }).await;
+        // close the row ONLY after the conflict-path repair succeeded (fix B3)
+        if result.is_ok() {
+            let conn = state.db.lock().await;
+            sync_journal::resolve_divergence(&conn, id, keep)
+                .map_err(|e| AppError::Other(format!("resolve_sync_divergence close failed: {e}")))?;
+        }
+        return result;
     }
     // No outbox conflict: apply the same semantics directly.
     if keep {
@@ -1356,6 +1366,12 @@ where
             outbox::enqueue(&conn, "edit", &entity, &entity_id, &serde_json::json!({}),
             ).map_err(|e| AppError::Other(format!("resolve_sync_divergence requeue failed: {e}")))?;
         }
+    }
+    // (fix B3): the state flip lands here — after the repair/requeue succeeded.
+    {
+        let conn = state.db.lock().await;
+        sync_journal::resolve_divergence(&conn, id, keep)
+            .map_err(|e| AppError::Other(format!("resolve_sync_divergence close failed: {e}")))?;
     }
     Ok(())
 }

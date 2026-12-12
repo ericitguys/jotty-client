@@ -94,6 +94,121 @@ pub fn clear_local_edit(conn: &Connection, id: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// The preflight YIELD path (closure-round fix B1): the server moved past the
+/// op's captured edit clock, but "server is master" does not mean "throw away
+/// every field the user touched". The 3-way merge runs here with the dirty
+/// shield OFF (the shield is bypassed deliberately — this row is about to be
+/// handed to the server) and fields the server NEVER touched survive: local
+/// title edit + server content move = title kept (re-armed as dirty for the
+/// next push), server content adopted. Fields the server moved AND the edit
+/// changed (both-moved) surface as a conflict exactly like the pull's 3-way.
+/// Returns true when the row changed.
+pub fn merge_yielded_server_note(conn: &Connection, n: &crate::jotty::models::ServerNote) -> AppResult<bool> {
+    let row = match get(conn, &n.id)? {
+        Some(r) => r,
+        None => return Ok(false),
+        None => return Ok(false),
+    };
+    let base = row
+        .server_shadow
+        .as_deref()
+        .and_then(parse_note_shadow)
+        .unwrap_or_else(|| note_shadow_from_row(&row, row.updated_at.as_deref().unwrap_or(""), 0));
+
+    let title_merge = merge_string_field(&base.title, &row.title, &n.title);
+    let cat_merge = merge_string_field(&base.category, &row.category, &n.category);
+    let content_merge = merge_content_field(base.content.as_deref(), &row.content, n.content.as_deref());
+
+    if title_merge == FieldMerge::Conflict
+        || cat_merge == FieldMerge::Conflict
+        || content_merge == FieldMerge::Conflict
+    {
+        surface_note_conflict(conn, &n.id, &base, &row, n)?;
+        // the surviving local intent needs a fresh carrier even here: keep the
+        // row dirty (nothing adopted) so the conflict UI owns it.
+        return Ok(false);
+    }
+
+    // (computed BEFORE the match arms move the FieldMerge variants)
+    let surviving_edit = (matches!(title_merge, FieldMerge::Keep) && row.title != base.title)
+        || (matches!(cat_merge, FieldMerge::Keep) && row.category != base.category)
+        || (matches!(content_merge, FieldMerge::Keep)
+            && !content_equal_for_pull(&row.content, base.content.as_deref().unwrap_or("")));
+
+    let new_title = match title_merge {
+        FieldMerge::Adopt(v) => v,
+        FieldMerge::Keep => row.title.clone(),
+        FieldMerge::Conflict => unreachable!(),
+    };
+    let new_category = match cat_merge {
+        FieldMerge::Adopt(v) => v,
+        FieldMerge::Keep => row.category.clone(),
+        FieldMerge::Conflict => unreachable!(),
+    };
+    let new_content = match content_merge {
+        FieldMerge::Adopt(v) => Some(v),
+        FieldMerge::Keep => Some(row.content.clone()),
+        FieldMerge::Conflict => unreachable!(),
+    };
+
+    let merged_content = new_content.unwrap_or_else(|| row.content.clone());
+
+    let shadow = note_shadow_from_server(n, row.dirty_epoch);
+    // No field truly moved (only trailing-trim-normalized diffs) → the server
+    // bytes are the SAME row post-normalization: adopt them verbatim (the
+    // pre-L2 rule-4 behavior: the client stores the server's normalized bytes,
+    // incl. the server's trailing trim) + stamps + shadow.
+    if new_title == row.title
+        && new_category == row.category
+        && content_equal_for_pull(&merged_content, &row.content)
+    {
+        conn.execute(
+            "UPDATE notes SET title=?2, content=?3, category=?4, created_at=?5, updated_at=?6, server_shadow=?7, dirty=0, deleted_at=NULL WHERE id=?1",
+            rusqlite::params![n.id, n.title, n.content.clone().unwrap_or_else(|| row.content.clone()), n.category, n.created_at, n.updated_at, note_shadow_json(&shadow)],
+        )?;
+        fts_refresh(conn, &n.id)?;
+        return Ok(false);
+    }
+
+    let shadow = note_shadow_from_server(n, row.dirty_epoch);
+    let epoch = row.dirty_epoch;
+    conn.execute(
+        "UPDATE notes SET title=?2, content=?3, category=?4, created_at=?5, updated_at=?6, server_shadow=?7, dirty=?8, dirty_epoch=?9, deleted_at=NULL WHERE id=?1",
+        rusqlite::params![
+            n.id,
+            new_title,
+            merged_content,
+            new_category,
+            n.created_at,
+            n.updated_at,
+            note_shadow_json(&shadow),
+            if surviving_edit { 1 } else { 0 },
+            if surviving_edit { epoch + 1 } else { epoch },
+        ],
+    )?;
+    fts_refresh(conn, &n.id)?;
+    if surviving_edit {
+        // re-arm the surviving field as a fresh queued update (its payload is the
+        // POST-merge row bytes: the server already carries the adopted fields, the
+        // next guard cycle replays this op only if the server has not moved since).
+        crate::db::outbox::enqueue(
+            conn,
+            "update",
+            "note",
+            &n.id,
+            &serde_json::json!({
+                "id": n.id,
+                "title": new_title,
+                "content": merged_content,
+                "category": new_category,
+                "yieldSurvivor": true,
+            }),
+        )?;
+    }
+    Ok(surviving_edit || new_title != row.title || new_category != row.category ||
+        !content_equal_for_pull(&merged_content, &row.content))
+}
+
 pub fn upsert_from_server(conn: &Connection, n: &ServerNote) -> AppResult<bool> {
     let existing = get(conn, &n.id)?;
     if let Some(row) = existing {

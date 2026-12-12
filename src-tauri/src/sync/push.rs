@@ -134,14 +134,21 @@ async fn preflight_note_update(
     // (1a) stamp CAPTURE FIRST-SIGHT — before any adoption/restamp this cycle
     // can move the row (kimi closure-2 HIGH: the FINAL op's compare must use
     // its own edit clock, not a stamp an intermediate's adoption left behind)
-    if !state.stamps.contains_key(&("note".to_string(), entity_id.to_string())) {
+    // (closure round: survivor re-capture) an op the YIELD re-armed carries
+    // yieldSurvivor=true — its edit clock is AFTER the merge (the row now
+    // carries the server's restamp); a stale first-sight capture (the yield's
+    // read, taken pre-merge) would make the survivor's guard see the server as
+    // newer FOREVER → yield-of-the-survivor loop. Re-capture it once.
+    let key = ("note".to_string(), entity_id.to_string());
+    let is_survivor = payload.get("yieldSurvivor").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    if !state.stamps.contains_key(&key) || (is_survivor && state.stamps.contains_key(&key)) {
         let stamp: Option<String> = conn
             .query_row("SELECT updated_at FROM notes WHERE id=?1", [entity_id], |r| {
                 r.get::<_, Option<String>>(0)
             })
             .optional()
             .map(|o| o.flatten())?;
-        state.stamps.insert(("note".to_string(), entity_id.to_string()), stamp);
+        state.stamps.insert(key, stamp);
     }
     // (1) an op chain converges on its LAST pending update op for the note:
     //    intermediates are CONSUMED WITHOUT A ROW WRITE (their transient
@@ -494,11 +501,13 @@ pub async fn push_pending(conn: &mut Connection, client: &JottyClient) -> AppRes
                             Ok(())
                         }
                         Ok(NotePreflight::YieldAndAdopt(server)) => {
-                            // Consume + converge: adopt the server's verbatim copy,
-                            // never PUT (clobber report 2026-12-11: a queued stale
-                            // desktop edit overwrote the phone's newer version).
-                            // (the outer Ok branch does the mark_done + pushed count)
-                            notes::adopt_server(conn, &server)?;
+                            // Consume + converge: the yield now runs the L2 3-way
+                            // field merge (closure round, fix B1) — fields the
+                            // server never touched SURVIVE the yield (re-armed for
+                            // the next push), both-moved fields surface as a
+                            // conflict, server-moved fields adopt; never a blind
+                            // whole-row overwrite.
+                            notes::merge_yielded_server_note(conn, &server)?;
                             Ok(())
                         }
                         Ok(NotePreflight::Replay) => match client.update_note(
@@ -2025,6 +2034,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preflight_yield_keeps_local_fields_the_server_did_not_touch() {
+        // (closure round, fix B1): the yield previously adopted the server row
+        // WHOLE, silently erasing a local title edit that coexisted with a
+        // server content move. The 3-way yield must keep the edited field
+        // (re-armed as dirty for the next push) and adopt only the moved field.
+        let s = MockServer::start().await;
+        // The catalog is STATEFUL: the PUT (survivor op) updates the server's
+        // title, so the L3 verify readback sees the server's POST-write state —
+        // a static catalog mock would make the verify "adopt" a pre-PUT stale
+        // copy and look like a regression that is actually fixture noise.
+        let server_title: Arc<std::sync::Mutex<String>> = Arc::new(std::sync::Mutex::new("Old Title".into()));
+        let get_title = server_title.clone();
+        Mock::given(method("GET")).and(path("/api/notes"))
+            .respond_with(move |_: &_| {
+                let t = get_title.lock().unwrap().clone();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    // server moved content to 12:00; title stays the shadow's title until the survivor PUT lands
+                    "notes": [{"id":"n1","title":t,"content":"server content","category":"Home","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-12-15T12:00:00.000Z","owner":"u"}]
+                }))
+            })
+            .mount(&s).await;
+        let put_title = server_title.clone();
+        Mock::given(method("PUT")).and(path("/api/notes/n1"))
+            .respond_with(move |_: &_| {
+                *put_title.lock().unwrap() = "New Title".into();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "success": true,
+                    "data": {"id":"n1","title":"New Title","content":"server content","category":"Home","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-12-15T12:05:00.000Z","owner":"u"}
+                }))
+            })
+            .expect(1)
+            .mount(&s).await;
+        let mut conn = db();
+        // shadow says base = old title + old content (acked at 10:00)
+        // row = title "New Title" (the local edit, un-acked) + old content
+        conn.execute(
+            "INSERT INTO notes (id, title, content, category, created_at, updated_at, dirty, deleted_at, dirty_epoch, server_shadow) VALUES ('n1','New Title','old content','Home','2026-01-01T00:00:00.000Z','2026-12-15T11:00:00.000+00:00',1,NULL,1,'{\"title\":\"Old Title\",\"content\":\"old content\",\"category\":\"Home\",\"updated_at\":\"2026-12-15T10:00:00.000Z\",\"ack_epoch\":1}')",
+            [],
+        ).unwrap();
+        outbox::enqueue(&conn, "update", "note", "n1", &serde_json::json!({"id":"n1","title":"New Title","content":"old content","category":"Home"})).unwrap();
+        let client = JottyClient::new(&s.uri(), "ck").unwrap();
+        let stats = push_pending(&mut conn, &client).await.unwrap();
+        s.verify().await;
+        assert_eq!(stats.pushed, 2, "stale op CONSUMES via the 3-way yield; the re-armed survivor PUTs the surviving field");
+        let row = crate::db::notes::get(&conn, "n1").unwrap().unwrap();
+        assert_eq!(row.title, "New Title", "the local title edit SURVIVES the server content move");
+        assert_eq!(row.content, "server content", "the server content move adopts");
+        assert!(!row.dirty, "the survivor op relayed the edit — clean after its ack");
+        let pending: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE state='pending'", [], |r| r.get(0)).unwrap();
+        assert_eq!(pending, 0, "the cycle settles: no yield-of-the-survivor loop");
+        let conflicts: i64 = conn.query_row("SELECT COUNT(*) FROM outbox WHERE state='conflict'", [], |r| r.get(0)).unwrap();
+        assert_eq!(conflicts, 0);
+    }
+
+    #[tokio::test]
     async fn note_update_replays_when_server_is_not_newer() {
         // server 10:55Z predates the row's 11:00 base -> normal replay wins.
         // L3 verify readback must return the post-PUT server copy; otherwise the
@@ -2317,7 +2381,7 @@ mod tests {
         // kimi design round (MEDIUM): a clean local list whose title/category
         // diverged from the server under the SAME stamp must adopt the
         // server's envelope (stamp-only gates pinned stale metadata)
-        let mut conn = db();
+        let conn = db();
         conn.execute(
             "INSERT INTO checklists (id, title, category, list_type, created_at, updated_at, dirty) VALUES ('l1','Stale Envelope','Home','simple','2026-01-01T00:00:00.000Z','2026-01-02T00:00:00.000Z',0)",
             [],

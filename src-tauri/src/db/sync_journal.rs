@@ -116,6 +116,28 @@ pub fn divergence_open_count(
     Ok(count)
 }
 
+/// Load a divergence row by id (state UNCHANGED — the resolve paths close it
+/// themselves after their repair succeeds; fix B3).
+pub fn get_divergence(conn: &Connection, id: i64) -> AppResult<Option<DivergenceRow>> {
+    let row: Option<DivergenceRow> = conn
+        .query_row(
+            "SELECT id, created_at, entity, entity_id, state, detail FROM sync_divergence WHERE id=?1",
+            [id],
+            |r| {
+                Ok(DivergenceRow {
+                    id: r.get(0)?,
+                    created_at: r.get(1)?,
+                    entity: r.get(2)?,
+                    entity_id: r.get(3)?,
+                    state: r.get(4)?,
+                    detail: r.get(5)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
 /// Resolve a divergence by id. Returns the resolved row (including its
 /// entity/entity_id) so the caller can apply the chosen repair.
 pub fn resolve_divergence(conn: &Connection, id: i64, keep_server: bool) -> AppResult<Option<DivergenceRow>> {
